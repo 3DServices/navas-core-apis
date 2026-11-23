@@ -16,7 +16,8 @@ from cassandra.auth import PlainTextAuthProvider
 from cassandra import ConsistencyLevel
 from cassandra.policies import TokenAwarePolicy, DCAwareRoundRobinPolicy
 from cassandra.query import SimpleStatement
-from .globals import reply, require_permission
+from flask import g
+from .globals import reply, require_permission, require_signed_in
 from .resources import resource_policy
 import base64
 from .globals import check_device
@@ -1027,91 +1028,127 @@ def _event_value_error(condition, value):
     return 'The trigger value cannot be read.'
 
 
+# (field, shortest length) every event rule needs.
+_EVENT_REQUIRED = (
+    ('event_name', 3),
+    ('event_description', 3),
+    ('event_condition', 3),
+    ('event_condition_value', 1),
+)
+
+
+def _text(value):
+    """A body value as text; None (or a missing key) is empty, not 'None'."""
+    return '' if value is None else str(value).strip()
+
+
+def event_fields(payload, owner=None):
+    """(fields, problem) for an event rule's create or update body.
+
+    A missing field used to raise KeyError, and the reply was a 500 whose
+    message was only the key name ("'event_condition_value'"). Now every field
+    that is missing or too short is named in one 400.
+
+    payload  the JSON body, {"data": {...}}
+    owner    for create: the signed-in account, used when the body sends no
+             event_owner_uid. None for update, which takes no owner.
+
+    alert_email, alert_phone_numbers and alert_channels are optional: empty
+    text and an empty list when left out.
+    """
+    data = payload.get('data') if isinstance(payload, dict) else None
+    if not isinstance(data, dict):
+        return None, 'Send the rule as {"data": {...}}.'
+    fields = {name: _text(data.get(name)) for name, _ in _EVENT_REQUIRED}
+    missing = [name for name, least in _EVENT_REQUIRED if len(fields[name]) < least]
+    if owner is not None:
+        fields['event_owner_uid'] = _text(data.get('event_owner_uid')) or _text(owner)
+        if len(fields['event_owner_uid']) < 3:
+            missing.append('event_owner_uid')
+    if missing:
+        hint = ''
+        if 'event_condition_value' in missing and _text(data.get('value')):
+            hint = ' (the trigger value goes in event_condition_value, not value)'
+        return None, 'Missing or too short: ' + ', '.join(missing) + hint + '.'
+    channels = data.get('alert_channels')
+    if channels in (None, ''):
+        channels = []
+    elif isinstance(channels, str):
+        channels = [c.strip() for c in channels.split(',') if c.strip()]
+    elif not isinstance(channels, list):
+        return None, 'alert_channels must be a list, e.g. ["push", "email"].'
+    fields['alert_email'] = _text(data.get('alert_email'))
+    fields['alert_phone_numbers'] = _text(data.get('alert_phone_numbers'))
+    fields['alert_channels'] = json.dumps(channels)
+    return fields, None
+
+
+def _signed_in_account():
+    """The account_uid require_signed_in established, or '' for an internal
+    caller (X-Service-Key), which must then name the owner itself."""
+    user = getattr(g, 'current_user', None) or {}
+    return str(user.get('account_uid') or '')
+
+
+# Anonymous callers are refused whatever AUTH_GATE_MODE says. A customer's
+# event_owner_uid (and the event_uid on update) is still checked against their
+# own account by access_guard before the route runs.
 @devices_bp.route("/events/create", methods=["POST"])
+@require_signed_in
 def create_new_device_event():
 
-    dbconnect = db_pool.connect()
-    
+    fields, problem = event_fields(request.get_json(silent=True),
+                                   owner=_signed_in_account())
+    if problem:
+        return reply('error', 400, problem, '')
+
+    problem = _event_value_error(fields['event_condition'], fields['event_condition_value'])
+    if problem:
+        return reply('error', 400, problem, '')
+
     try:
-        payload_data = request.get_json()
+        dbconnect = db_pool.connect()
+        EventID = str(uuid.uuid4())
 
-        if(len(str(payload_data['data']['event_name'])) > 2) and (len(str(payload_data['data']['event_description'])) > 2) and (len(str(payload_data['data']['event_condition'])) > 2) and (len(str(payload_data['data']['event_condition_value'])) > 0) and (len(str(payload_data['data']['event_owner_uid'])) > 2):
+        with dbconnect:
+            with dbconnect.cursor() as cursor:
+                cursor.execute("INSERT INTO dll_device_events VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s);", (EventID, fields['event_name'], fields['event_description'], fields['event_condition'], fields['event_condition_value'], datetime.datetime.now().date(), fields['event_owner_uid'], '0', fields['alert_channels'], fields['alert_email'], fields['alert_phone_numbers'],))
 
-            EventName = str(payload_data['data']['event_name'])
-            EventDescription = str(payload_data['data']['event_description'])
-            EventCondition = str(payload_data['data']['event_condition'])
-            AlertEmail = str(payload_data['data']['alert_email'])
-            AlertPhoneNumbers = str(payload_data['data']['alert_phone_numbers'])
-            AlertChannels = json.dumps(payload_data['data']['alert_channels'])
-            EventCondition_value = str(payload_data['data']['event_condition_value'])
-            EventOwner = str(payload_data['data']['event_owner_uid'])
-
-            problem = _event_value_error(EventCondition, EventCondition_value)
-            if problem:
-                return reply('error', 400, problem, '')
-
-            EventID = str(uuid.uuid4())
-
-            with dbconnect:
-                with dbconnect.cursor() as cursor:
-                    cursor.execute("INSERT INTO dll_device_events VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s);", (str(EventID), EventName, EventDescription, EventCondition, EventCondition_value, datetime.datetime.now().date(), EventOwner, '0', AlertChannels, AlertEmail, AlertPhoneNumbers,))
-
-                    return reply('success', 200, 'Event Creation SuccessFul', str(EventID))
-
-        else:
-            return reply('error', 400, 'Something Is Missing', '')
+        return reply('success', 200, 'Event Creation SuccessFul', EventID)
 
     except Exception as error:
         return reply('error',  500, str(error), '')
-    
+
 
 #update_event value and email
-    
+
 @devices_bp.route("/events/<string:event_uid>/update", methods=["POST"])
+@require_signed_in
 def update_event(event_uid):
 
+    fields, problem = event_fields(request.get_json(silent=True))
+    if problem:
+        return reply('error', 400, problem, '')
+
+    problem = _event_value_error(fields['event_condition'], fields['event_condition_value'])
+    if problem:
+        return reply('error', 400, problem, '')
+
     try:
-
         dbconnect = db_pool.connect()
-        payload_data = request.get_json()
 
-        if(len(str(payload_data['data']['event_name'])) > 2) and (len(str(payload_data['data']['event_description'])) > 2) and (len(str(payload_data['data']['event_condition'])) > 2) and (len(str(payload_data['data']['event_condition_value'])) > 0):
+        with dbconnect:
+            with dbconnect.cursor() as cursor:
+                cursor.execute("UPDATE dll_device_events SET event_display_name=%s,event_description=%s,event_condition=%s,event_condition_value=%s,notification_alert_method=%s,notification_alert_channel=%s,notification_phone_numbers=%s WHERE event_local_uid=%s;", (fields['event_name'], fields['event_description'], fields['event_condition'], fields['event_condition_value'], fields['alert_channels'], fields['alert_email'], fields['alert_phone_numbers'], str(event_uid),))
 
-            EventName = str(payload_data['data']['event_name'])
-            EventDescription = str(payload_data['data']['event_description'])
-            EventCondition = str(payload_data['data']['event_condition'])
-            AlertEmail = str(payload_data['data']['alert_email'])
-            AlertPhoneNumbers = str(payload_data['data']['alert_phone_numbers'])
-            AlertChannels = json.dumps(payload_data['data']['alert_channels'])
-            EventCondition_value = str(payload_data['data']['event_condition_value'])
-            Event_UID = str(event_uid)
+                if cursor.rowcount == 0:
+                    return reply('error', 400, 'Unable to Find Event', '')
 
-            problem = _event_value_error(EventCondition, EventCondition_value)
-            if problem:
-                return reply('error', 400, problem, '')
-
-            with dbconnect:
-                with dbconnect.cursor() as cursor:
-                    cursor.execute("SELECT * FROM dll_device_events WHERE event_local_uid=%s;", (str(Event_UID),))
-
-                    if(cursor.rowcount == 1):
-
-                        cursor.execute("UPDATE dll_device_events SET event_display_name=%s,event_description=%s,event_condition=%s,event_condition_value=%s,notification_alert_method=%s,notification_alert_channel=%s,notification_phone_numbers=%s WHERE event_local_uid=%s;", (EventName, EventDescription, EventCondition, EventCondition_value, AlertChannels, AlertEmail, AlertPhoneNumbers, Event_UID,))
-
-                        return reply('success', 200, 'Event Update SuccessFul', '')
-
-                    elif(cursor.rowcount == 0):
-                        return reply('error', 400, 'Unable to Find Event', '')
-
-                    else:
-                        return reply('error', 400, 'Unable to complete request', '')
-
-        else:
-            return reply('error', 400, 'Something Is Missing', '')
+        return reply('success', 200, 'Event Update SuccessFul', '')
 
     except Exception as error:
         return reply('error', 500, str(error), '')
-    
+
 
 #get all events of the account
 @devices_bp.route("/events/getall", methods=["POST"])
