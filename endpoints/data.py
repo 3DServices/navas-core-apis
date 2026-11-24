@@ -32,6 +32,7 @@ import time
 import os
 from .globals import CheckHardware2
 from . import location_store
+from . import overspeed
 from . import io_events_store
 from . import stops
 from . import geofence_report
@@ -2829,6 +2830,15 @@ def overspeeding_report_data():
         start_ddmmyyyy = start_dt.strftime("%d-%m-%Y")
         end_ddmmyyyy = end_dt.strftime("%d-%m-%Y")
 
+        # Optional speed_limit (km/h): measure against the GPS history at this
+        # speed instead of listing the speed alerts that fired.
+        limit, problem = overspeed.speed_limit(payload_data['data'].get('speed_limit'))
+        if problem:
+            return reply('error', 400, problem, '')
+        if limit is not None and (end_dt - start_dt).days + 1 > overspeed.MAX_DAYS:
+            return reply('error', 400, 'Pick %d days or fewer for a report against a speed limit.'
+                         % overspeed.MAX_DAYS, '')
+
         # Fetch device names from Cassandra
         device_names = {}
         try:
@@ -2849,6 +2859,45 @@ def overspeeding_report_data():
             except Exception:
                 for imei in report_devices:
                     device_names[imei] = imei
+
+        if limit is not None:
+            dbconnect.close()
+            # One read per unit per day, compacted as it arrives: a busy unit
+            # logs about 13,000 fixes a day, too many to hold a month of at
+            # once. The reads run side by side; one after another, 3 units
+            # for a week took 17 s from a development machine.
+            days = []
+            day = start_dt
+            while day <= end_dt:
+                days.append(day.strftime("%d-%m-%Y"))
+                day += timedelta(days=1)
+
+            def _day_of(job):
+                device_imei, stamp = job
+                fixes, _ = location_store.fixes(
+                    _cassandra_session, device_imei, stamp, stamp,
+                    dedupe_coordinates=False, newest_first=False)
+                return device_imei, overspeed.compact(fixes, limit)
+
+            kept = {imei: [] for imei in report_devices}
+            from concurrent.futures import ThreadPoolExecutor
+            try:
+                with ThreadPoolExecutor(max_workers=overspeed.PARALLEL_READS) as pool:
+                    for device_imei, fixes in pool.map(
+                            _day_of, [(imei, stamp) for imei in report_devices for stamp in days]):
+                        kept[device_imei].extend(fixes)
+            except location_store.PositionsUnavailable as error:
+                logging.warning('overspeeding_report_data: positions unavailable: %s', error)
+                return reply('error', 503, 'Position data is temporarily unavailable, please retry', '')
+
+            all_events = []
+            for device_imei in report_devices:
+                rows = overspeed.episodes(kept[device_imei], limit)
+                if rows:
+                    all_events.append({device_names.get(device_imei, device_imei): rows})
+            if all_events:
+                return reply('success', 200, 'Found Overspeeding Events', all_events)
+            return reply('error', 400, 'No Overspeeding Events Found', '')
 
         with dbconnect:
             with dbconnect.cursor() as cursor:
