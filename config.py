@@ -138,6 +138,12 @@ SANTRIPE_COLLECTIONS_URL = os.environ.get(
     "SANTRIPE_COLLECTIONS_URL",
     "https://optimus.santripe.com/collections/mobile-money",
 )
+# A purchase whose PIN prompt is not approved within this many minutes is
+# marked 'expired' (shown as "Not completed"). The prompt itself lapses after
+# a few minutes; the margin leaves room for a slow webhook. A webhook that
+# arrives later still marks it 'successful' and issues the tokens.
+PAYMENT_PENDING_TIMEOUT_MINUTES = int(
+    os.environ.get("PAYMENT_PENDING_TIMEOUT_MINUTES", "15"))
 
 
 # ── Distance lookups (distancematrix.ai) ───────────────────────────────────

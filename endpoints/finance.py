@@ -19,7 +19,36 @@ from .globals import check_device
 import uuid
 import string
 from .globals import SubscriptionManager
-from config import SANTRIPE_API_KEY, SANTRIPE_COLLECTIONS_URL
+from config import (SANTRIPE_API_KEY, SANTRIPE_COLLECTIONS_URL,
+                    PAYMENT_PENDING_TIMEOUT_MINUTES)
+
+
+def _expire_stale_pending(cursor, owners=None, payment_uid=None):
+    """Mark purchases still 'pending' after the timeout as 'expired'.
+
+    Scoped to one company's purchases (owners) or one purchase (payment_uid).
+    Rows with created_at use it; older rows without one only have a date, so
+    they expire once that day is over. The webhook updates by remote_uid
+    whatever the status, so a late 'successful' still lands.
+    Never raises: a failure here must not hide the history.
+    """
+    if not owners and not payment_uid:
+        return
+    try:
+        cursor.execute(
+            "UPDATE dll_payment_logs SET payment_status='expired' "
+            "WHERE LOWER(payment_status)='pending' "
+            "AND (payment_account = ANY(%s::text[]) OR payment_uid = %s) "
+            "AND ((created_at IS NOT NULL AND "
+            "      created_at < now() - make_interval(mins => %s)) "
+            "  OR (created_at IS NULL AND "
+            "      payment_date < to_char(current_date, 'YYYY-MM-DD')))",
+            (list(owners or []), payment_uid or '',
+             PAYMENT_PENDING_TIMEOUT_MINUTES))
+    except psycopg2.Error as error:
+        # e.g. migration 062 not run yet (no created_at column).
+        print(f"[payments] pending expiry skipped: {type(error).__name__}")
+        cursor.connection.rollback()
 
 finance_bp = Blueprint("Finance", __name__)
 
@@ -53,9 +82,20 @@ def MoMoPayment_Charge(PhoneNumber, Country, Curreny, LocalAmount, PaymentRefera
                                    data=json.dumps(_Payload),
                                    headers={"Content-type": "application/json"},
                                    timeout=30)
-        return _DebitUser.json()
+        try:
+            return _DebitUser.json()
+        except ValueError:
+            # Not JSON: the gateway answered with an error page (e.g. 404
+            # when its collections URL moved). Log the status only — the
+            # payload holds the key and the payer's number.
+            current_app.logger.error(
+                "Santripe collections returned HTTP %s (non-JSON) from %s",
+                _DebitUser.status_code, SANTRIPE_COLLECTIONS_URL)
+            return "gateway_unavailable"
 
     except Exception as error:
+        current_app.logger.error("Santripe collections request failed: %s",
+                                 type(error).__name__)
         return "internal_error"
 
 
@@ -149,6 +189,12 @@ def BuyTokens():
                              "Mobile money payments are not set up on this "
                              "server yet. Please contact support.", "")
 
+            if _PaymentRoute == "gateway_unavailable":
+                return reply("error", 502,
+                             "The mobile money provider is not accepting "
+                             "payments right now. No money was taken. "
+                             "Please try again later.", "")
+
             if not isinstance(_PaymentRoute, dict):
                 return reply("error", 500, "Payment Gateway Error - Please Try Again", "")
 
@@ -189,6 +235,12 @@ def BuyTokens():
             elif _InitiatePayment == 'error':
                 return reply("error", 400, "Check Your Payment Information", "")
 
+            # Any other answer used to fall off the end of the view (Flask
+            # then raised on the None return). Say what the gateway said.
+            return reply("error", 502,
+                         str(_PaymentRoute.get('message')
+                             or "Payment could not be started. Please try again."), "")
+
         else:
             return reply("error", 400, "Some Information Is Missing", "")
 
@@ -204,6 +256,7 @@ def TransactionStatus(transaction_uid):
 
         with _dbconnect:
             with _dbconnect.cursor() as cursor:
+                _expire_stale_pending(cursor, payment_uid=str(transaction_uid))
                 cursor.execute("SELECT payment_status FROM dll_payment_logs WHERE payment_uid=%s", (str(transaction_uid),))
 
                 if(cursor.rowcount == 1):
@@ -323,21 +376,43 @@ def SpecialTokenAuthorization():
     except Exception as error:
         return reply('error', 500, str(error), "")
 
+def _payment_logs_have_created_at(cursor):
+    cursor.execute(
+        "SELECT 1 FROM information_schema.columns "
+        "WHERE table_name='dll_payment_logs' AND column_name='created_at'")
+    return cursor.fetchone() is not None
+
+
 #get transactions
 @finance_bp.route("/payments/transactions/<transaction_owner>/list", methods=["GET"])
 @require_permission('finance.view')
 def TransactionLogs(transaction_owner):
     try:
-        # Read-only: one SELECT after resolve_wallet_owner, no writes.
-        _dbconnect = db_pool.connect(readonly=True)
+        # Not read-only: stale pending purchases are expired before the list
+        # is read, so the history never shows a dead prompt as pending.
+        _dbconnect = db_pool.connect()
         with _dbconnect:
             with _dbconnect.cursor() as cursor:
                 # Purchases are logged against the login that paid. A company
                 # sees every purchase made under its account, not only the ones
                 # its owner login made.
                 _, _PaymentOwners = resolve_wallet_owner(cursor, transaction_owner)
+                _expire_stale_pending(cursor, owners=_PaymentOwners)
+                _dbconnect.commit()
+                _HasCreatedAt = _payment_logs_have_created_at(cursor)
 
-                cursor.execute("SELECT payment_uid,token_number,token_validity,total_cost,payment_currency,payment_date,payment_status FROM dll_payment_logs WHERE payment_account = ANY(%s) ORDER BY id DESC", (_PaymentOwners,))
+                # token_number is the token's id, not a count: the quantity
+                # and the token's name are added so the app can say
+                # "2 × Tracking 30 days" instead of showing an id.
+                cursor.execute(
+                    "SELECT pl.payment_uid, pl.token_number, pl.token_validity, pl.total_cost, "
+                    "pl.payment_currency, pl.payment_date, pl.payment_status, "
+                    "pl.token_quantity, tr.token_name, "
+                    + ("pl.created_at " if _HasCreatedAt else "NULL ") +
+                    "FROM dll_payment_logs pl "
+                    "LEFT JOIN dll_tokens_registry tr ON tr.token_id = pl.token_number "
+                    "WHERE pl.payment_account = ANY(%s) ORDER BY pl.id DESC",
+                    (_PaymentOwners,))
 
                 if(cursor.rowcount >= 1):
 
@@ -353,7 +428,12 @@ def TransactionLogs(transaction_owner):
                             "total_cost": str(Payment[3]),
                             "payment_currency": str(Payment[4]),
                             "date": Payment[5],
-                            "payment_status": Payment[6]
+                            "payment_status": Payment[6],
+                            "token_quantity": str(Payment[7]) if Payment[7] is not None else "",
+                            "token_name": Payment[8] or "",
+                            # ISO 8601 with offset; "" for purchases made
+                            # before migration 062.
+                            "created_at": Payment[9].isoformat() if Payment[9] else ""
                         }
                         _transactionTmp_Holder.append(_SingleTransaction)
 

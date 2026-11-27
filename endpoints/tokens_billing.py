@@ -503,8 +503,11 @@ def ClientToken_Balance(client_uid):
             client_name = client_info[1]
 
             cursor.execute(
+                # Oldest first: the wallet is a FIFO queue (the oldest pack is
+                # consumed first), and without an ORDER BY Postgres returned
+                # rows in whatever order it liked, so the app's queue did too.
                 "SELECT token_hours_left, token_hours_used, token_balance, token_billing_uid, token_used_units, token_units_left, token_status "
-                "FROM dll_user_token_accounts WHERE client_uid = ANY(%s)",
+                "FROM dll_user_token_accounts WHERE client_uid = ANY(%s) ORDER BY id ASC",
                 (owner_uids,)
             )
 
