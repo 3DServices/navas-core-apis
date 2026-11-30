@@ -11,9 +11,11 @@ One-time seed: adds the Waswa AI permissions to RBAC under the 'waswa' module.
 It only creates the permissions. It does not give them to any role: choose
 who gets them in the CMS under RBAC -> Roles -> Edit role -> "waswa".
 
-Super admins, and admins on internal (non-customer) accounts, already have
-all three without being assigned them. Customer accounts never get them,
-even if they are ticked on a role a customer admin shares.
+Platform admins (super_admin, system, system_account) hold them without
+being assigned them; every other 3D Services role holds what it is granted
+(migration 063 grants them to super_admin, admin and Super-Admin). Customer
+accounts never get them, even if they are ticked on a role a customer admin
+shares.
 
 Safe to run more than once.
 

@@ -26,7 +26,8 @@ from . import db_pool
 from flask import Blueprint, request, g, current_app
 
 from .globals import (reply, require_auth, require_staff, log_audit_event,
-                      is_customer_account, _is_platform_admin)
+                      is_customer_account, _is_platform_admin,
+                      _get_user_permissions)
 
 
 resources_bp = Blueprint('resources_bp', __name__)
@@ -176,6 +177,19 @@ def resource_policy():
     policy = _load_policy(user) if user else _OPEN
     g._resource_policy = policy
     return policy
+
+
+def policy_for_account(account_uid):
+    """The policy for [account_uid], for callers with no signed-in request user
+    (the Waswa data API, which authenticates with its own token). Same rules
+    as resource_policy(). None for an unknown or inactive account: the caller
+    must refuse it rather than read anything."""
+    role, account_type, account_root, _ = _get_user_permissions(account_uid)
+    if role is None:
+        return None
+    return _load_policy({'account_uid': str(account_uid), 'role': role,
+                         'account_type': account_type,
+                         'account_root': account_root})
 
 
 class ResourceDenied(Exception):

@@ -711,6 +711,14 @@ def main():
     if args.replay:
         return replay(args.replay, args.questions)
 
+    if args.agent_version and not args.base_url:
+        # In-process, the app reads its version from this environment on
+        # every turn. The per-request agent_version is honoured only for
+        # internal reviewers, so without this the customer rows would quietly
+        # run the default version. Over --base-url only reviewer accounts can
+        # pick: check each row's recorded agent_version.
+        os.environ['WASWA_AGENT_VERSION'] = args.agent_version
+
     if not os.path.exists(args.questions):
         print('no eval set at %s -- run scripts/waswa_eval_build.py first'
               % args.questions)

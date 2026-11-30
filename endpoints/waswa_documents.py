@@ -40,6 +40,10 @@ from flask import current_app
 from .waswa_answers import RuleError, log, can, PERM_APPROVE
 
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+# A .docx/.xlsx is a zip. Its unpacked size and file count are checked before
+# anything is unpacked: a small file can expand to gigabytes (a zip bomb).
+MAX_UNZIPPED_BYTES = 200 * 1024 * 1024
+MAX_ZIP_ENTRIES = 5000
 ALLOWED = {'.pdf', '.docx', '.xlsx', '.md', '.txt'}
 UPLOADABLE_LEVELS = (2, 3, 4, 5, 6)   # level 1 is structured product data only
 DOCUMENT_TYPES = ('procedure', 'policy', 'manual', 'faq', 'strategy',
@@ -105,6 +109,20 @@ def upload_root():
 # ── Conversion ─────────────────────────────────────────────────────────────
 
 _W = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'
+
+
+def _check_zip(data, ext):
+    """Refuse an Office file whose contents would unpack too large."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            entries = archive.infolist()
+    except zipfile.BadZipFile:
+        raise RuleError(f'This {ext} could not be opened. Save it again and '
+                        're-upload.')
+    if (len(entries) > MAX_ZIP_ENTRIES
+            or sum(e.file_size for e in entries) > MAX_UNZIPPED_BYTES):
+        raise RuleError(f'This {ext} is too large once opened. Split it into '
+                        'smaller documents and upload those.')
 
 
 def _docx_to_markdown(data, title):
@@ -219,6 +237,9 @@ def to_markdown(filename, data, title, workdir):
     path = os.path.join(workdir, 'original' + ext)
     with open(path, 'wb') as handle:
         handle.write(data)
+
+    if ext in ('.docx', '.xlsx'):
+        _check_zip(data, ext)
 
     if ext == '.pdf':
         markdown = _pdf_to_markdown(path, title)

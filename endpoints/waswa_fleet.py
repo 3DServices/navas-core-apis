@@ -63,11 +63,17 @@ _PLACES_TIMEOUT = 6
 
 # ── Scope ───────────────────────────────────────────────────────────────────
 
-def build_scope(account_uid, client_uid, is_staff=False):
-    """The only thing that decides whose data a tool may read."""
+def build_scope(account_uid, client_uid, is_staff=False, resources=None):
+    """The only thing that decides whose data a tool may read.
+
+    is_staff: may name any client (waswa.fleet_all_clients). resources: the
+    caller's resources.ResourcePolicy, so a customer's team member sees through
+    Waswa only the geofences the app shows them. None means no restriction.
+    """
     return {'account_uid': str(account_uid or ''),
             'client_uid': str(client_uid or ''),
-            'is_staff': bool(is_staff)}
+            'is_staff': bool(is_staff),
+            'resources': resources}
 
 
 def _target_client(scope, requested):
@@ -1040,6 +1046,20 @@ def fleet_status(client_uid=None, scope=None):
     return result
 
 
+# The client parameter every fleet tool takes. "Staff only." was all it used
+# to say, and staff questions naming a client were answered from 3D Services'
+# own account because the model left it out.
+_CLIENT_UID_PARAM = {
+    'type': 'string',
+    'description': (
+        "3D Services staff only: the id of the client whose fleet to read, "
+        "copied exactly from the question (for example "
+        "'MTUzMDc1MDE2NDA0NTUyNjUy'). REQUIRED whenever a staff member asks "
+        "about a client or a client's vehicle; leave it out only for 3D "
+        "Services' own account. Ignored for customers, who only ever see "
+        "their own account."),
+}
+
 TOOL_SPECS = [
     {
         'type': 'function',
@@ -1057,9 +1077,7 @@ TOOL_SPECS = [
                 'properties': {
                     'query': {'type': 'string',
                               'description': 'Plate, name, make/model or IMEI.'},
-                    'client_uid': {'type': 'string',
-                                   'description': ('Staff only: whose fleet to '
-                                                   'search. Ignored for customers.')},
+                    'client_uid': _CLIENT_UID_PARAM,
                 },
             },
         },
@@ -1079,7 +1097,7 @@ TOOL_SPECS = [
                 'properties': {
                     'imei': {'type': 'string',
                              'description': 'The unit IMEI, from unit_find.'},
-                    'client_uid': {'type': 'string', 'description': 'Staff only.'},
+                    'client_uid': _CLIENT_UID_PARAM,
                 },
                 'required': ['imei'],
             },
@@ -1100,7 +1118,7 @@ TOOL_SPECS = [
                     'imei': {'type': 'string', 'description': 'From unit_find.'},
                     'from_date': {'type': 'string', 'description': 'DD-MM-YYYY.'},
                     'to_date': {'type': 'string', 'description': 'DD-MM-YYYY.'},
-                    'client_uid': {'type': 'string', 'description': 'Staff only.'},
+                    'client_uid': _CLIENT_UID_PARAM,
                 },
                 'required': ['imei', 'from_date', 'to_date'],
             },
@@ -1136,7 +1154,7 @@ TOOL_SPECS = [
                                         'are checked. Pass it whenever the '
                                         'question says fast, speeding or over '
                                         'a limit — it also cuts the cost.')},
-                    'client_uid': {'type': 'string', 'description': 'Staff only.'},
+                    'client_uid': _CLIENT_UID_PARAM,
                 },
                 'required': ['imei', 'from_date', 'to_date'],
             },
@@ -1157,7 +1175,7 @@ TOOL_SPECS = [
             'parameters': {
                 'type': 'object',
                 'properties': {
-                    'client_uid': {'type': 'string', 'description': 'Staff only.'},
+                    'client_uid': _CLIENT_UID_PARAM,
                 },
             },
         },
@@ -1176,7 +1194,7 @@ TOOL_SPECS = [
             'parameters': {
                 'type': 'object',
                 'properties': {
-                    'client_uid': {'type': 'string', 'description': 'Staff only.'},
+                    'client_uid': _CLIENT_UID_PARAM,
                 },
             },
         },
@@ -1195,7 +1213,7 @@ TOOL_SPECS = [
                 'type': 'object',
                 'properties': {
                     'days': {'type': 'integer', 'description': '1-31. Default 7.'},
-                    'client_uid': {'type': 'string', 'description': 'Staff only.'},
+                    'client_uid': _CLIENT_UID_PARAM,
                 },
             },
         },
@@ -1217,7 +1235,7 @@ TOOL_SPECS = [
                              'description': 'How far back, 1-365. Default 30.'},
                     'limit': {'type': 'integer',
                               'description': 'How many, 1-50. Default 10.'},
-                    'client_uid': {'type': 'string', 'description': 'Staff only.'},
+                    'client_uid': _CLIENT_UID_PARAM,
                 },
             },
         },
@@ -1237,7 +1255,7 @@ TOOL_SPECS = [
             'parameters': {
                 'type': 'object',
                 'properties': {
-                    'client_uid': {'type': 'string', 'description': 'Staff only.'},
+                    'client_uid': _CLIENT_UID_PARAM,
                 },
             },
         },
@@ -1435,6 +1453,11 @@ def geofences_list(client_uid=None, scope=None):
                         "ORDER BY geozone_name", (target,))
             columns = [c[0] for c in cur.description]
             rows = [dict(zip(columns, r)) for r in cur.fetchall()]
+        # The same rule as the app's geofence list (geozones.py): a team
+        # member without a grant does not see zones held in a resource.
+        policy = (scope or {}).get('resources')
+        if policy is not None:
+            rows = policy.apply('geozone', rows, 'geozone_uid')
     except psycopg2.Error as error:
         _warn('geofences unreadable: %s', error)
         return {'found': False, 'unavailable': True,
@@ -1550,4 +1573,8 @@ def dispatch(tool_name, arguments, scope=None):
     except TypeError as error:
         return {'error': f'bad arguments for {tool_name}: {error}'}
     except Exception as error:      # noqa: BLE001 - never break the turn
-        return {'error': f'{tool_name} failed: {error}'}
+        # The detail is logged, not handed to the model: driver errors carry
+        # hostnames and connection details the model may repeat.
+        _warn('%s failed: %s', tool_name, error)
+        return {'error': f'{tool_name} failed with an internal error. Do not '
+                         'guess an answer and do not say there is nothing.'}

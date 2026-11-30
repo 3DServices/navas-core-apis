@@ -44,6 +44,7 @@ from functools import wraps
 
 import psycopg2
 from flask import request, current_app, g
+from werkzeug.exceptions import RequestEntityTooLarge
 
 from . import waswa_answers as wa
 from . import waswa_documents as wd
@@ -77,7 +78,8 @@ def _gate(permission=None):
                 # Always JSON: an HTML 500 page reaches the CMS as an
                 # unreadable "failed to parse response".
                 current_app.logger.exception('[waswa] permission lookup failed')
-                return reply('error', 503, f'Could not check permissions: {error}', '')
+                return reply('error', 503, 'Could not check your permissions '
+                             'just now. Please try again.', '')
             if not who:
                 return reply('error', 401, 'Invalid or inactive account.', '')
             if permission and not wa.can(who, permission):
@@ -91,9 +93,14 @@ def _gate(permission=None):
             g.waswa_who = who
             try:
                 return func(*args, **kwargs)
-            except Exception as error:      # noqa: BLE001
+            except RequestEntityTooLarge:
+                return reply('error', 413, 'That file is too large: the limit '
+                             f'is {wd.MAX_UPLOAD_BYTES // (1024 * 1024)} MB.', '')
+            except Exception:      # noqa: BLE001
+                # The detail goes to the log; the reply says only that it failed.
                 current_app.logger.exception('[waswa] console endpoint failed')
-                return reply('error', 500, f'Waswa console error: {error}', '')
+                return reply('error', 500, 'Something went wrong in the Waswa '
+                             'console. It has been logged; please try again.', '')
         return wrapped
     return decorator
 
@@ -109,6 +116,7 @@ def _run(work, audit=None):
     except wa.RuleError as error:
         return reply('error', error.status, str(error), '')
     except psycopg2.Error as error:
+        current_app.logger.exception('[waswa] console change failed')
         return reply('error', 500, _db_message(error), '')
     finally:
         conn.close()
@@ -149,7 +157,9 @@ def _db_message(error):
         return ('The database is missing part of the Waswa setup (' + detail +
                 '). Run python run_migration_041.py and python '
                 'run_migration_042.py on the API server, then restart the API.')
-    return f'Database error: {detail}'
+    # Anything else: the raw error (SQL, constraint names, hosts) is in the
+    # log written by the caller, not in the reply.
+    return 'A database error stopped this. It has been logged; please try again.'
 
 
 def _iso(value):
@@ -493,6 +503,9 @@ def source_detail(source_uid):
 
 @_gate(wa.PERM_REVIEW)
 def source_upload():
+    # Refuse an oversized body before Flask reads it into memory or a temp
+    # file, rather than after (25 MB file plus room for the form fields).
+    request.max_content_length = wd.MAX_UPLOAD_BYTES + 1024 * 1024
     upload = request.files.get('file')
     if upload is None or not upload.filename:
         return reply('error', 400, 'Choose a file to upload (form field "file").', '')

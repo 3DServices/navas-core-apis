@@ -373,6 +373,24 @@ def _is_platform_admin(role, account_type):
     return role in ('super_admin', 'system') or account_type == 'system_account'
 
 
+# 3D Services' own account types, as stored in dll_access_relay (the column is
+# free text and both spellings are live, hence the lower-casing). Every staff
+# login is one of these; every customer login is a client/customer type.
+INTERNAL_ACCOUNT_TYPES = frozenset({'inhouse', 'admin', 'operator', 'system_account'})
+
+
+def is_internal_account(role, account_type):
+    """True only for a 3D Services staff login.
+
+    Stricter than `not is_customer_account(...)`: an account type nobody has
+    listed is NOT staff. Used where being wrong would show one customer's data
+    or internal material to another (Waswa), so an unknown type fails closed.
+    """
+    if is_customer_account(role, account_type):
+        return False
+    return str(account_type or '').strip().lower() in INTERNAL_ACCOUNT_TYPES
+
+
 def resolve_wallet_owner(cursor, uid):
     """Map any account uid to the client wallet it belongs to.
 

@@ -35,9 +35,12 @@ Routes (all under /waswa/data, all need `Authorization: Bearer <data token>`):
   GET  /knowledge/sources                         documents this account may draw on
   POST /knowledge/search                          a search, as the diagnostic runs it
   POST /tools/<name>                              run a fleet/knowledge/product tool
+  GET  /allowance                                 may this account ask again (limits)
 """
 
 import json
+import os
+import time
 import uuid
 
 from flask import Blueprint, current_app, g, request
@@ -48,7 +51,9 @@ from . import waswa_data_auth
 from . import waswa_fleet
 from . import waswa_knowledge
 from . import waswa_products
-from .globals import reply
+from . import waswa_platform
+from . import resources
+from .globals import reply, log_audit_event
 from .waswa_context import _account, build_context, render_for_prompt
 
 PREFIX = '/waswa/data'
@@ -147,24 +152,87 @@ def _not_found():
 
 # ── Who is asking ──────────────────────────────────────────────────────────
 
+def _who():
+    """waswa_answers.caller() for this token's account, once per request."""
+    if not hasattr(g, '_waswa_who'):
+        g._waswa_who = waswa_answers.caller(_account_uid())
+    return g._waswa_who
+
+
 def _audience():
-    return waswa_answers.audience_for(waswa_answers.caller(_account_uid()))
+    return waswa_answers.audience_for(_who())
 
 
 def _fleet_scope():
-    """Whose fleet the tools may read: this account's client, and any client
-    only when the account is staff. Built from the database, never from the
-    request."""
+    """Whose fleet the tools may read, or None for an inactive account.
+
+    This account's client; any client only for 3D Services staff holding
+    waswa.fleet_all_clients. A customer's team member is further limited by
+    resources, exactly as in the app. Built from the database, never from the
+    request or the model.
+    """
+    who = _who()
+    if who is None:
+        return None
     with _conn().cursor() as cur:
         account = _account(cur, _account_uid())
     client_uid = account[0] if account else None
-    return waswa_fleet.build_scope(_account_uid(), client_uid,
-                                   is_staff=(_audience() == 'staff'))
+    return waswa_fleet.build_scope(
+        _account_uid(), client_uid,
+        is_staff=waswa_answers.can(who, waswa_answers.PERM_ALL_CLIENTS),
+        resources=resources.policy_for_account(_account_uid()))
+
+
+def _audit_cross_client(scope, tool_name, arguments):
+    """Record a staff read of another client's fleet. Never breaks the call."""
+    target = str(arguments.get('client_uid') or '').strip()
+    if not target or target == scope.get('client_uid'):
+        return
+    try:
+        log_audit_event(
+            actor=_account_uid(), action='WASWA_CLIENT_READ',
+            obj=f'Waswa {tool_name} on client {target[:80]}',
+            domain='AI', tenant_id=target,
+            meta={'tool': tool_name, 'client_uid': target})
+    except Exception:       # noqa: BLE001 - the audit write must not lose the answer
+        current_app.logger.exception('waswa: cross-client audit write failed')
+
+
+def _account_note(scope, requested):
+    """What the model must be told about WHOSE fleet a result is, or None.
+
+    Without it the model presented the caller's own vehicles as another
+    client's (a customer who named a client), said a client had no vehicles
+    (staff without the permission), and gave 3D Services' own geofences as a
+    customer's (staff who named no client).
+    """
+    own = scope.get('client_uid') or ''
+    if not scope.get('is_staff'):
+        if requested and requested != own:
+            return ('client_uid %s was IGNORED: this person may only see their '
+                    'own account, so this result is THEIR OWN account and says '
+                    'nothing about %s. Tell them you can only show their own '
+                    'account; never present this as the other account, and '
+                    'never say the other account has or lacks anything.'
+                    % (requested[:40], requested[:40]))
+        return None
+    if not requested:
+        return ("No client_uid was given, so this is 3D Services' OWN internal "
+                "account, not any customer's. If the person asked about a "
+                "client, call this tool again with client_uid set to that "
+                "client's id (copy it exactly from the question). Never present "
+                "this result as a client's.")
+    return None
 
 
 @waswa_data_bp.route('/caller', methods=['GET'])
 def caller():
-    return reply('success', 200, 'OK', {'audience': _audience()})
+    who = _who()
+    return reply('success', 200, 'OK', {
+        'audience': _audience(),
+        'is_internal': bool(who and who.get('is_internal')),
+        'can_review': waswa_answers.can(who, waswa_answers.PERM_REVIEW),
+        'all_clients': waswa_answers.can(who, waswa_answers.PERM_ALL_CLIENTS)})
 
 
 @waswa_data_bp.route('/context', methods=['GET'])
@@ -214,26 +282,32 @@ def prompt():
 @waswa_data_bp.route('/conversations', methods=['POST'])
 def open_conversation():
     """Resume the requested conversation if it is this account's, else the
-    account's recent open one on this surface, else open a new one."""
+    account's recent open one on this surface, else open a new one.
+
+    new_conversation=true skips the resume: the person pressed "New chat" and
+    must not be answered from turns they can no longer see.
+    """
     body = _body()
     surface = str(body.get('surface') or 'mobile').strip().lower()[:20]
     requested = body.get('conversation_uid')
+    fresh = body.get('new_conversation') is True
     with _conn().cursor() as cur:
         if requested and _owns_conversation(cur, requested, resumable=True):
             return reply('success', 200, 'OK',
                          {'conversation_uid': str(requested), 'resumed': True})
         # An unknown or someone else's uid is not honoured; a fresh
         # conversation is opened rather than writing into theirs.
-        cur.execute(
-            "SELECT conversation_uid FROM dll_waswa_conversations "
-            "WHERE account_uid = %s AND surface = %s AND status = 'open' "
-            "  AND last_activity_at > NOW() - (%s * INTERVAL '1 minute') "
-            "ORDER BY last_activity_at DESC LIMIT 1",
-            (str(_account_uid()), surface, _CONVERSATION_IDLE_MINUTES))
-        if cur.rowcount:
-            return reply('success', 200, 'OK',
-                         {'conversation_uid': cur.fetchone()[0],
-                          'resumed': True})
+        if not fresh:
+            cur.execute(
+                "SELECT conversation_uid FROM dll_waswa_conversations "
+                "WHERE account_uid = %s AND surface = %s AND status = 'open' "
+                "  AND last_activity_at > NOW() - (%s * INTERVAL '1 minute') "
+                "ORDER BY last_activity_at DESC LIMIT 1",
+                (str(_account_uid()), surface, _CONVERSATION_IDLE_MINUTES))
+            if cur.rowcount:
+                return reply('success', 200, 'OK',
+                             {'conversation_uid': cur.fetchone()[0],
+                              'resumed': True})
 
         account = _account(cur, _account_uid())
         root = account[0] if account else None
@@ -278,28 +352,158 @@ def record_turn(conversation_uid):
         return reply('error', 400, 'role must be user or assistant, and '
                      'content a string.', '')
     message_uid = str(uuid.uuid4())
-    with _conn().cursor() as cur:
-        if not _owns_conversation(cur, conversation_uid):
-            return _not_found()
-        cur.execute(
-            "SELECT COALESCE(MAX(turn_index), -1) + 1 "
-            "FROM dll_waswa_messages WHERE conversation_uid = %s",
-            (str(conversation_uid),))
-        turn_index = cur.fetchone()[0]
-        cur.execute(
-            "INSERT INTO dll_waswa_messages "
-            "(message_uid, conversation_uid, turn_index, role, content, "
-            " intent, router_tier, model, prompt_version, blocked_reason, "
-            " latency_ms) "
-            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
-            (message_uid, str(conversation_uid), turn_index, role, content,
-             body.get('intent'), body.get('router_tier'), body.get('model'),
-             body.get('prompt_version'), body.get('blocked_reason'),
-             body.get('latency_ms')))
-        cur.execute(
-            "UPDATE dll_waswa_conversations SET last_activity_at = NOW() "
-            "WHERE conversation_uid = %s", (str(conversation_uid),))
+    columns = ['message_uid', 'conversation_uid', 'turn_index', 'role',
+               'content', 'intent', 'router_tier', 'model', 'prompt_version',
+               'blocked_reason', 'latency_ms']
+    usage = [_tokens(body.get('prompt_tokens')),
+             _tokens(body.get('completion_tokens'))]
+    conn = _conn()
+    if any(n is not None for n in usage) and _has_usage_columns(conn):
+        columns += ['prompt_tokens', 'completion_tokens']
+    else:
+        usage = []
+    # One transaction, with the conversation row locked while the turn is
+    # numbered: two turns written at once used to both get MAX+1.
+    #
+    # Committed and rolled back explicitly. `with conn:` must not be used
+    # here: on this pooled read-only connection it is deliberately a no-op
+    # (db_pool.PooledConnection.__enter__), so it would neither commit nor
+    # roll back, and the turn would be lost when the connection went back.
+    conn.autocommit = False
+    try:
+        with conn.cursor() as cur:
+            owned = _owns_conversation(cur, conversation_uid)
+            if owned:
+                cur.execute(
+                    "SELECT 1 FROM dll_waswa_conversations "
+                    "WHERE conversation_uid = %s FOR UPDATE",
+                    (str(conversation_uid),))
+                cur.execute(
+                    "SELECT COALESCE(MAX(turn_index), -1) + 1 "
+                    "FROM dll_waswa_messages WHERE conversation_uid = %s",
+                    (str(conversation_uid),))
+                turn_index = cur.fetchone()[0]
+                values = [message_uid, str(conversation_uid), turn_index, role,
+                          content, body.get('intent'), body.get('router_tier'),
+                          body.get('model'), body.get('prompt_version'),
+                          body.get('blocked_reason'), body.get('latency_ms')]
+                cur.execute(
+                    "INSERT INTO dll_waswa_messages (%s) VALUES (%s)" % (
+                        ', '.join(columns), ', '.join(['%s'] * len(columns))),
+                    values + usage)
+                cur.execute(
+                    "UPDATE dll_waswa_conversations SET last_activity_at = NOW() "
+                    "WHERE conversation_uid = %s", (str(conversation_uid),))
+        if owned:
+            conn.commit()
+        else:
+            conn.rollback()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.autocommit = True
+    if not owned:
+        return _not_found()
     return reply('success', 201, 'Created', {'message_uid': message_uid})
+
+
+def _tokens(value):
+    """A token count from the body, or None. Never negative, never absurd."""
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number if 0 <= number < 10_000_000 else None
+
+
+# Whether migration 064's token columns exist, and when that was last checked.
+# Rechecked every few minutes, so the columns are picked up once the migration
+# runs without a restart.
+_USAGE_COLUMNS = {'present': None, 'checked': 0.0}
+
+
+def _has_usage_columns(conn):
+    now = time.monotonic()
+    known = _USAGE_COLUMNS['present']
+    if known or (known is not None and now - _USAGE_COLUMNS['checked'] < 300):
+        return bool(known)
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT COUNT(*) FROM information_schema.columns "
+            "WHERE table_name = 'dll_waswa_messages' "
+            "AND column_name IN ('prompt_tokens', 'completion_tokens')")
+        present = cur.fetchone()[0] == 2
+    _USAGE_COLUMNS.update(present=present, checked=now)
+    return present
+
+
+# ── Limits ─────────────────────────────────────────────────────────────────
+# Counted from the database, so every worker process enforces the same limit
+# (the app's own rate limiter keeps its counts in each process's memory).
+
+def _limit(name, default):
+    try:
+        return max(0, int(os.environ.get(name, default)))
+    except ValueError:
+        return default
+
+
+@waswa_data_bp.route('/allowance', methods=['GET'])
+def allowance():
+    """May this account ask Waswa another question right now?
+
+    {'allowed': bool, 'reason': str|None, 'retry_after': seconds|None}
+    reason is one of: per_minute, per_hour, per_day, account_tokens,
+    total_tokens. A limit set to 0 is off.
+    """
+    per_minute = _limit('WASWA_MESSAGES_PER_MINUTE', 8)
+    per_hour = _limit('WASWA_MESSAGES_PER_HOUR', 60)
+    per_day = _limit('WASWA_MESSAGES_PER_DAY', 300)
+    account_tokens = _limit('WASWA_DAILY_TOKENS_PER_ACCOUNT', 1_000_000)
+    total_tokens = _limit('WASWA_DAILY_TOKENS_TOTAL', 20_000_000)
+
+    conn = _conn()
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT COUNT(*) FILTER (WHERE m.created_at > NOW() - INTERVAL '1 minute'), "
+            "       COUNT(*) FILTER (WHERE m.created_at > NOW() - INTERVAL '1 hour'), "
+            "       COUNT(*) "
+            "  FROM dll_waswa_messages m "
+            "  JOIN dll_waswa_conversations c USING (conversation_uid) "
+            " WHERE c.account_uid = %s AND m.role = 'user' "
+            "   AND m.created_at > NOW() - INTERVAL '1 day'",
+            (str(_account_uid()),))
+        minute, hour, day = cur.fetchone()
+
+        used_account = used_total = 0
+        if (account_tokens or total_tokens) and _has_usage_columns(conn):
+            cur.execute(
+                "SELECT COALESCE(SUM(COALESCE(m.prompt_tokens, 0) "
+                "                    + COALESCE(m.completion_tokens, 0)) "
+                "         FILTER (WHERE c.account_uid = %s), 0), "
+                "       COALESCE(SUM(COALESCE(m.prompt_tokens, 0) "
+                "                    + COALESCE(m.completion_tokens, 0)), 0) "
+                "  FROM dll_waswa_messages m "
+                "  JOIN dll_waswa_conversations c USING (conversation_uid) "
+                " WHERE m.role = 'assistant' "
+                "   AND m.created_at >= date_trunc('day', NOW())",
+                (str(_account_uid()),))
+            used_account, used_total = cur.fetchone()
+
+    checks = (
+        ('per_minute', per_minute, minute, 60),
+        ('per_hour', per_hour, hour, 15 * 60),
+        ('per_day', per_day, day, 60 * 60),
+        ('account_tokens', account_tokens, used_account, 60 * 60),
+        ('total_tokens', total_tokens, used_total, 60 * 60),
+    )
+    for reason, ceiling, used, retry_after in checks:
+        if ceiling and used >= ceiling:
+            return reply('success', 200, 'OK', {
+                'allowed': False, 'reason': reason, 'retry_after': retry_after})
+    return reply('success', 200, 'OK',
+                 {'allowed': True, 'reason': None, 'retry_after': None})
 
 
 @waswa_data_bp.route('/conversations/<conversation_uid>/transparency',
@@ -401,13 +605,33 @@ def run_tool(name):
     result the model is given.
     """
     body = _body()
-    arguments = {k: v for k, v in dict(body.get('arguments') or {}).items()
+    raw = body.get('arguments')
+    arguments = {k: v for k, v in (raw if isinstance(raw, dict) else {}).items()
                  if k not in _SERVER_ONLY_ARGS}
+
+    if name in waswa_platform.PLATFORM_TOOLS:
+        # Company-wide: 3D Services staff who may read every client, only.
+        who = _who()
+        if not (who and who.get('is_internal')
+                and waswa_answers.can(who, waswa_answers.PERM_ALL_CLIENTS)):
+            result = {'found': False,
+                      'reason': ('Company-wide figures and client lookup are '
+                                 'only for 3D Services staff with access to '
+                                 'all clients. Say you cannot share them.')}
+        else:
+            result = waswa_platform.dispatch(name, arguments, _conn())
+        return reply('success', 200, 'OK', {'owner': 'platform',
+                                               'result': _plain(result)})
 
     if name in waswa_fleet._DISPATCH:
         scope = _fleet_scope()
+        if scope is None:
+            return reply('error', 403, 'This account is not active.', '')
+        requested = str(arguments.get('client_uid') or '').strip()
         if not scope.get('is_staff'):
             arguments.pop('client_uid', None)
+        else:
+            _audit_cross_client(scope, name, arguments)
         if body.get('strict'):
             try:
                 result = waswa_fleet._DISPATCH[name](**arguments, scope=scope)
@@ -415,6 +639,9 @@ def run_tool(name):
                 return reply('error', 503, 'fleet_unavailable: %s' % error, '')
         else:
             result = waswa_fleet.dispatch(name, arguments, scope=scope)
+        note = _account_note(scope, requested)
+        if note and isinstance(result, dict):
+            result = dict(result, account_note=note)
         return reply('success', 200, 'OK', {'owner': 'fleet',
                                                'result': _plain(result)})
 
