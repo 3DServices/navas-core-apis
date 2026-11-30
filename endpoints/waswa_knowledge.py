@@ -489,7 +489,7 @@ TOOL_SPECS = [
                             'Omit unless the question names a kind of '
                             'document.')},
                     'limit': {'type': 'integer',
-                              'description': 'Results to return, 1-8. Default 4.'},
+                              'description': 'Results to return, 1-8. Default 6.'},
                 },
                 'required': ['query'],
             },
@@ -517,7 +517,7 @@ TOOL_SPECS = [
                             'app uses, e.g. "add a vehicle", "top up tokens", '
                             '"export a trip report".')},
                     'limit': {'type': 'integer',
-                              'description': 'Results to return, 1-8. Default 4.'},
+                              'description': 'Results to return, 1-8. Default 3.'},
                 },
                 'required': ['query'],
             },

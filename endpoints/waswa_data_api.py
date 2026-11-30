@@ -40,8 +40,13 @@ Routes (all under /waswa/data, all need `Authorization: Bearer <data token>`):
 
 import json
 import os
+import re
 import time
 import uuid
+
+import psycopg2
+import psycopg2.errors
+import psycopg2.extras
 
 from flask import Blueprint, current_app, g, request
 
@@ -198,6 +203,13 @@ def _audit_cross_client(scope, tool_name, arguments):
         current_app.logger.exception('waswa: cross-client audit write failed')
 
 
+# An account id as people paste it: base64-style ('MTUzMDc1MDE2NDA0NTUyNjUy')
+# or a UUID -- letters AND digits, so plates and IMEIs never match.
+_ACCOUNT_ID = re.compile(
+    r'(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{20,40}'
+    r'|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}')
+
+
 def _account_note(scope, requested):
     """What the model must be told about WHOSE fleet a result is, or None.
 
@@ -351,61 +363,68 @@ def record_turn(conversation_uid):
     if role not in _ROLES or not isinstance(content, str):
         return reply('error', 400, 'role must be user or assistant, and '
                      'content a string.', '')
+    evidence = body.get('evidence') or []
+    if not isinstance(evidence, list):
+        return reply('error', 400, 'evidence must be a list.', '')
     message_uid = str(uuid.uuid4())
-    columns = ['message_uid', 'conversation_uid', 'turn_index', 'role',
-               'content', 'intent', 'router_tier', 'model', 'prompt_version',
-               'blocked_reason', 'latency_ms']
+    columns = ['message_uid', 'conversation_uid', 'role', 'content', 'intent',
+               'router_tier', 'model', 'prompt_version', 'blocked_reason',
+               'latency_ms']
+    values = [message_uid, str(conversation_uid), role, content,
+              body.get('intent'), body.get('router_tier'), body.get('model'),
+              body.get('prompt_version'), body.get('blocked_reason'),
+              body.get('latency_ms')]
+    conn = _conn()
     usage = [_tokens(body.get('prompt_tokens')),
              _tokens(body.get('completion_tokens'))]
-    conn = _conn()
     if any(n is not None for n in usage) and _has_usage_columns(conn):
         columns += ['prompt_tokens', 'completion_tokens']
-    else:
-        usage = []
-    # One transaction, with the conversation row locked while the turn is
-    # numbered: two turns written at once used to both get MAX+1.
-    #
-    # Committed and rolled back explicitly. `with conn:` must not be used
-    # here: on this pooled read-only connection it is deliberately a no-op
-    # (db_pool.PooledConnection.__enter__), so it would neither commit nor
-    # roll back, and the turn would be lost when the connection went back.
-    conn.autocommit = False
-    try:
-        with conn.cursor() as cur:
-            owned = _owns_conversation(cur, conversation_uid)
-            if owned:
-                cur.execute(
-                    "SELECT 1 FROM dll_waswa_conversations "
-                    "WHERE conversation_uid = %s FOR UPDATE",
-                    (str(conversation_uid),))
-                cur.execute(
-                    "SELECT COALESCE(MAX(turn_index), -1) + 1 "
-                    "FROM dll_waswa_messages WHERE conversation_uid = %s",
-                    (str(conversation_uid),))
-                turn_index = cur.fetchone()[0]
-                values = [message_uid, str(conversation_uid), turn_index, role,
-                          content, body.get('intent'), body.get('router_tier'),
-                          body.get('model'), body.get('prompt_version'),
-                          body.get('blocked_reason'), body.get('latency_ms')]
-                cur.execute(
-                    "INSERT INTO dll_waswa_messages (%s) VALUES (%s)" % (
-                        ', '.join(columns), ', '.join(['%s'] * len(columns))),
-                    values + usage)
-                cur.execute(
-                    "UPDATE dll_waswa_conversations SET last_activity_at = NOW() "
-                    "WHERE conversation_uid = %s", (str(conversation_uid),))
-        if owned:
-            conn.commit()
-        else:
-            conn.rollback()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.autocommit = True
-    if not owned:
-        return _not_found()
+        values += usage
+
+    # ONE statement, so ONE round trip, and atomic on its own (no
+    # transaction to manage on this autocommit connection): touching the
+    # conversation checks it is this account's and locks it, and the turn is
+    # numbered and inserted in the same statement. Two turns written at the
+    # same instant can still read the same MAX: the unique index on
+    # (conversation_uid, turn_index) (migration 064) refuses the second, which
+    # is then numbered again with a fresh read.
+    sql = (
+        "WITH conv AS ("
+        "  UPDATE dll_waswa_conversations SET last_activity_at = NOW() "
+        "   WHERE conversation_uid = %%s AND account_uid = %%s "
+        "  RETURNING conversation_uid) "
+        "INSERT INTO dll_waswa_messages (%s, turn_index) "
+        "SELECT %s, (SELECT COALESCE(MAX(turn_index), -1) + 1 "
+        "              FROM dll_waswa_messages WHERE conversation_uid = %%s) "
+        "  FROM conv RETURNING turn_index" % (
+            ', '.join(columns), ', '.join(['%s'] * len(columns))))
+    params = [str(conversation_uid), str(_account_uid())] + values + [str(conversation_uid)]
+    with conn.cursor() as cur:
+        for attempt in range(3):
+            try:
+                cur.execute(sql, params)
+                break
+            except psycopg2.errors.UniqueViolation:
+                if attempt == 2:
+                    raise
+        if not cur.rowcount:
+            return _not_found()
+        if evidence:
+            _insert_evidence(cur, message_uid, evidence)
     return reply('success', 201, 'Created', {'message_uid': message_uid})
+
+
+def _insert_evidence(cur, message_uid, items):
+    """All of a message's evidence rows in one statement."""
+    rows = []
+    for item in items:
+        source_kind, source_ref, authority_level = (list(item) + [None] * 3)[:3]
+        rows.append((str(message_uid), source_kind, source_ref, authority_level))
+    psycopg2.extras.execute_values(
+        cur,
+        "INSERT INTO dll_waswa_evidence "
+        "(message_uid, source_kind, source_ref, authority_level) VALUES %s",
+        rows)
 
 
 def _tokens(value):
@@ -539,13 +558,8 @@ def record_evidence(message_uid):
             (str(message_uid), str(_account_uid())))
         if not cur.rowcount:
             return reply('error', 404, 'No such message for this account.', '')
-        for item in items:
-            source_kind, source_ref, authority_level = (list(item) + [None] * 3)[:3]
-            cur.execute(
-                "INSERT INTO dll_waswa_evidence "
-                "(message_uid, source_kind, source_ref, authority_level) "
-                "VALUES (%s, %s, %s, %s)",
-                (str(message_uid), source_kind, source_ref, authority_level))
+        if items:
+            _insert_evidence(cur, message_uid, items)
     return reply('success', 201, 'Created', {'recorded': len(items)})
 
 
@@ -628,6 +642,11 @@ def run_tool(name):
         if scope is None:
             return reply('error', 403, 'This account is not active.', '')
         requested = str(arguments.get('client_uid') or '').strip()
+        # An account id put in a search instead of client_uid is the same
+        # request, and gets the same "ignored" note (acceptance S2/S8).
+        query = str(arguments.get('query') or '').strip()
+        if not requested and _ACCOUNT_ID.fullmatch(query):
+            requested = query
         if not scope.get('is_staff'):
             arguments.pop('client_uid', None)
         else:

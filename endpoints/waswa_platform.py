@@ -173,14 +173,18 @@ def client_find(conn, name=None):
             "SELECT ca.client_uid, ca.client_name, NULL AS matched_user "
             "  FROM dll_client_accounts ca "
             " WHERE (ca.is_deleted = FALSE OR ca.is_deleted IS NULL) "
-            "   AND ca.client_name ILIKE %s "
+            "   AND (ca.client_name ILIKE %s OR ca.client_uid = %s) "
             "UNION "
             "SELECT ca.client_uid, ca.client_name, ar.display_name "
             "  FROM dll_access_relay ar "
             "  JOIN dll_client_accounts ca ON ca.client_uid = ar.account_root "
             " WHERE (ca.is_deleted = FALSE OR ca.is_deleted IS NULL) "
-            "   AND ar.access_status = 'active' AND ar.display_name ILIKE %s "
-            "LIMIT %s", (pattern, pattern, _FIND_LIMIT + 1))
+            "   AND ar.access_status = 'active' "
+            "   AND (ar.display_name ILIKE %s OR ar.account_uid = %s) "
+            # Given an id, the model looked it up here and was told "no client
+            # named like that" -- so an id (a client's or one of its users')
+            # is matched exactly too.
+            "LIMIT %s", (pattern, text, pattern, text, _FIND_LIMIT + 1))
         rows = cur.fetchall()
     # One entry per client: a client matched by its own name AND by a user's
     # name is still one client (it was offered as "two accounts").

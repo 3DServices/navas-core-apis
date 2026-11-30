@@ -1049,15 +1049,13 @@ def fleet_status(client_uid=None, scope=None):
 # The client parameter every fleet tool takes. "Staff only." was all it used
 # to say, and staff questions naming a client were answered from 3D Services'
 # own account because the model left it out.
+# Shown only to staff who may read every client (assistant._tools_for); the
+# fuller instruction is given once, in the staff system note, rather than in
+# all nine tools. Customers never see the parameter, and the data API drops it
+# for them whatever the model sends.
 _CLIENT_UID_PARAM = {
     'type': 'string',
-    'description': (
-        "3D Services staff only: the id of the client whose fleet to read, "
-        "copied exactly from the question (for example "
-        "'MTUzMDc1MDE2NDA0NTUyNjUy'). REQUIRED whenever a staff member asks "
-        "about a client or a client's vehicle; leave it out only for 3D "
-        "Services' own account. Ignored for customers, who only ever see "
-        "their own account."),
+    'description': "Client id, exactly as in the question. Required for a client's fleet.",
 }
 
 TOOL_SPECS = [
@@ -1212,7 +1210,7 @@ TOOL_SPECS = [
             'parameters': {
                 'type': 'object',
                 'properties': {
-                    'days': {'type': 'integer', 'description': '1-31. Default 7.'},
+                    'days': {'type': 'integer', 'description': '1-31. Default 2.'},
                     'client_uid': _CLIENT_UID_PARAM,
                 },
             },

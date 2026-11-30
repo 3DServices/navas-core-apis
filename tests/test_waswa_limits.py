@@ -34,6 +34,8 @@ from endpoints import waswa_answers as wa  # noqa: E402
 from endpoints import waswa_console as console  # noqa: E402
 from endpoints import waswa_data_api as api  # noqa: E402
 from endpoints import waswa_documents as wd  # noqa: E402
+from endpoints import fleet  # noqa: E402
+from endpoints import device_listing  # noqa: E402
 
 
 class Patch:
@@ -357,9 +359,11 @@ def test_a_large_tool_result_is_cut_and_says_so():
 # ── 5. turn numbering ──────────────────────────────────────────────────────
 
 class _TurnCursor:
-    def __init__(self, conn):
-        self.conn = conn
-        self.rowcount = 1
+    """Fails the first [duplicates] inserts as a duplicate turn number."""
+
+    def __init__(self, log, duplicates=0, owned=True):
+        self.log, self.duplicates, self.owned = log, duplicates, owned
+        self.rowcount = 0
 
     def __enter__(self):
         return self
@@ -368,80 +372,67 @@ class _TurnCursor:
         return False
 
     def execute(self, sql, params=None):
-        if not self.conn.autocommit:
-            self.conn.in_transaction = True
-        self.conn.log.append((sql, params))
-
-    def fetchone(self):
-        return (4,)
+        self.log.append((sql, params))
+        if sql.startswith('WITH conv') and self.duplicates:
+            self.duplicates -= 1
+            raise api.psycopg2.errors.UniqueViolation('duplicate turn')
+        self.rowcount = 1 if self.owned else 0
 
 
 class _TurnConn:
-    """Behaves like db_pool's read-only PooledConnection: `with conn:` does
-    nothing, and psycopg2 refuses to change autocommit inside a transaction."""
-
-    def __init__(self, log):
-        self.log = log
-        self._autocommit = True
-        self.in_transaction = False
-        self.states = []
-
-    @property
-    def autocommit(self):
-        return self._autocommit
-
-    @autocommit.setter
-    def autocommit(self, value):
-        if self.in_transaction:
-            raise RuntimeError('set_session cannot be used inside a transaction')
-        self._autocommit = value
+    def __init__(self, cursor):
+        self._cursor = cursor
 
     def cursor(self):
-        self.states.append(self._autocommit)
-        return _TurnCursor(self)
-
-    def commit(self):
-        self.log.append(('COMMIT', None))
-        self.in_transaction = False
-
-    def rollback(self):
-        self.log.append(('ROLLBACK', None))
-        self.in_transaction = False
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
+        return self._cursor
 
 
-def test_a_turn_is_numbered_inside_a_locked_transaction_and_keeps_its_usage():
-    log = []
-    conn = _TurnConn(log)
+def _record(body, duplicates=0, owned=True):
+    log, evidence = [], []
+    cursor = _TurnCursor(log, duplicates, owned)
     patch = Patch()
     patch(api.waswa_data_auth, 'verify', lambda token: 'U-1')
-    patch(api, '_conn', lambda: conn)
+    patch(api, '_conn', lambda: _TurnConn(cursor))
     patch(api, '_has_usage_columns', lambda c: True)
+    patch(api.psycopg2.extras, 'execute_values',
+          lambda cur, sql, rows: evidence.extend(rows))
     app = Flask(__name__)
     app.register_blueprint(api.waswa_data_bp)
     try:
         resp = app.test_client().post(
             '/waswa/data/conversations/CONV/messages',
-            headers={'Authorization': 'Bearer t'},
-            json={'role': 'assistant', 'content': 'hi',
-                  'prompt_tokens': 1200, 'completion_tokens': 80})
+            headers={'Authorization': 'Bearer t'}, json=body)
     finally:
         patch.restore()
+    return resp, log, evidence
+
+
+def test_a_turn_is_saved_in_one_statement_with_its_usage_and_evidence():
+    resp, log, evidence = _record({
+        'role': 'assistant', 'content': 'hi', 'prompt_tokens': 1200,
+        'completion_tokens': 80,
+        'evidence': [['tool', 'unit_find()', 1], ['document', 'kb', 2]]})
     assert resp.status_code == 201
-    assert conn.states and not any(conn.states), 'must not run in autocommit'
-    assert conn.autocommit is True, 'autocommit restored for the pool'
-    sql = [s for s, _ in log]
-    lock = next(i for i, s in enumerate(sql) if 'FOR UPDATE' in s)
-    number = next(i for i, s in enumerate(sql) if 'MAX(turn_index)' in s)
-    assert lock < number
-    insert = next(p for s, p in log if s.startswith('INSERT INTO dll_waswa_messages'))
-    assert insert[2] == 4 and insert[-2:] == [1200, 80]
-    assert sql[-1] == 'COMMIT', 'the turn must be committed, not left open'
+    assert len(log) == 1, 'one round trip for the turn'
+    sql, params = log[0]
+    # The conversation must be this account's, and is touched in the same
+    # statement that numbers and inserts the turn.
+    assert 'account_uid = %s' in sql and 'MAX(turn_index)' in sql
+    assert params[:2] == ['CONV', 'U-1']
+    assert 1200 in params and 80 in params
+    assert [row[1:] for row in evidence] == [('tool', 'unit_find()', 1),
+                                             ('document', 'kb', 2)]
+
+
+def test_a_duplicate_turn_number_is_numbered_again():
+    resp, log, _ = _record({'role': 'user', 'content': 'hi'}, duplicates=2)
+    assert resp.status_code == 201 and len(log) == 3
+
+
+def test_another_accounts_conversation_is_not_written():
+    resp, _, evidence = _record({'role': 'user', 'content': 'hi',
+                                 'evidence': [['tool', 'x', 1]]}, owned=False)
+    assert resp.status_code == 404 and evidence == []
 
 
 # ── 6. uploads and console errors ──────────────────────────────────────────
@@ -505,6 +496,174 @@ def test_a_console_failure_does_not_reply_with_the_raw_error():
         pgcode = '23505'
         pgerror = 'duplicate key value violates unique constraint "x"'
     assert 'duplicate' not in console._db_message(Err())
+
+
+# ── 7. an unreachable live store ───────────────────────────────────────────
+
+def test_the_redis_client_does_not_back_off_for_half_a_minute():
+    patch = Patch()
+    patch(device_listing, '_redis_client', None)
+    try:
+        client = device_listing._redis()
+        retry = client.get_connection_kwargs().get('retry') or client.connection_pool.connection_kwargs.get('retry')
+        assert retry is not None and retry._retries <= 1
+    finally:
+        patch.restore()
+
+
+def test_a_failed_redis_is_skipped_for_a_while():
+    calls = {'redis': 0, 'feed': 0}
+
+    class Down:
+        def mget(self, keys):
+            calls['redis'] += 1
+            raise TimeoutError('no redis')
+
+    def feed(imeis):
+        calls['feed'] += 1
+        return {}
+
+    patch = Patch()
+    patch(fleet, '_redis', lambda: Down())
+    patch(fleet, '_feed_snapshots', feed)
+    patch(fleet, 'LIVE_FEED_URL', 'https://feed.example')
+    patch(fleet, '_redis_down_until', 0.0)
+    try:
+        fleet._snapshots(['1', '2'])
+        fleet._snapshots(['1', '2'])
+        fleet._snapshots(['3'])
+        assert calls == {'redis': 1, 'feed': 3}, calls
+        # Without a feed, a store known to be down is reported at once.
+        patch(fleet, 'LIVE_FEED_URL', '')
+        try:
+            fleet._snapshots(['1'])
+        except fleet._LiveStoreDown:
+            pass
+        else:
+            raise AssertionError('a down store was not reported')
+        assert calls['redis'] == 1
+    finally:
+        patch.restore()
+
+
+# ── 8. prompt size: what each caller is sent ───────────────────────────────
+
+def test_the_tool_list_differs_only_by_the_company_wide_tools():
+    own = assistant._tools_for(False)
+    staff = assistant._tools_for(True)
+    assert 'platform_summary' not in json.dumps(own)
+    assert 'platform_summary' in json.dumps(staff)
+    # Everyone keeps client_uid: without it a customer's mention of another
+    # client's id went into a search and became "that client has no vehicles".
+    fleet = [t for t in own if t['function']['name'] in assistant.waswa_fleet._DISPATCH]
+    assert fleet and all('client_uid' in t['function']['parameters']['properties']
+                         for t in fleet)
+    # ...with the short description, not the old 420-character one.
+    assert len(assistant.waswa_fleet._CLIENT_UID_PARAM['description']) < 100
+
+
+def test_the_standing_instructions_keep_every_rule():
+    text = assistant._standing_instructions(9)
+    for must in ('call unit_find', 'ask which one', 'knowledge_search',
+                 '"unavailable": true', 'Never turn it into a count, a zero',
+                 'date range', 'never quote or compare prices',
+                 'never invent a product'):
+        assert must in text, must
+
+
+def test_the_sales_paragraph_follows_the_prompt_version():
+    # Before v10 the stored prompt has no reconciled sales policy, so the
+    # code adds its own; from v10 the prompt carries it and the code does not
+    # (it contradicted v9's "do not raise sales opportunities").
+    v9 = assistant._standing_instructions(9)
+    v10 = assistant._standing_instructions(10)
+    assert 'NEEDS:' in v9 and 'NEEDS:' not in v10
+    assert assistant._standing_instructions(None) == v9
+    for text in (v9, v10):
+        assert 'TOTALS:' in text and '"unavailable": true' in text
+
+
+def test_prompt_v10_keeps_the_security_and_pricing_rules():
+    path = os.path.join(ROOT, 'database', 'prompts', 'waswa_runtime_v10.md')
+    # Whitespace collapsed, so line wrapping in the file does not matter.
+    text = ' '.join(open(path, encoding='utf-8').read().split())
+    for must in (
+            # who the person is, and account scoping
+            'never by what the person says',
+            'A customer sees only their own account',
+            'Never discuss another customer', 'never present one account',
+            'client id was ignored',
+            # tool use and truth
+            'call them now', 'found: false',
+            'State a number the account context or a tool did not return',
+            'Never the file name', 'Customers get no source line',
+            'could not read is not zero',
+            # prices, approvals, credentials
+            'no price book', 'never quote or compare prices',
+            'Ask for a PIN, password', 'needs approval',
+            # the reconciled sales policy
+            'never unprompted', 'fix first',
+            'A suggestion is information, not an offer'):
+        assert must in text, must
+
+
+def test_old_answers_are_shortened_but_the_latest_is_kept_whole():
+    long_answer = 'x' * 5000
+    history = [{'role': 'user', 'content': 'q1'},
+               {'role': 'assistant', 'content': long_answer},
+               {'role': 'user', 'content': 'q2'},
+               {'role': 'assistant', 'content': long_answer}]
+    out = assistant._trim_history(history)
+    assert len(out[1]['content']) < 1300 and 'shortened' in out[1]['content']
+    assert out[3]['content'] == long_answer
+    assert history[1]['content'] == long_answer, 'input not modified'
+
+
+def _forcing(caller, message, prefetch):
+    store = _Store()
+    store.caller = lambda: caller
+    seen = []
+
+    def model(messages, allow_tools=True, force_tools=False, deadline=None, tools=None):
+        seen.append(force_tools)
+        return {'status': 'ok', 'message': {'content': 'You have 5 vehicles.'},
+                'finish_reason': 'stop', 'usage': {}}
+    patch = Patch()
+    patch(assistant, '_extract_account_uid', lambda: 'U-1')
+    patch(assistant, 'DataClient', lambda token: store)
+    patch(assistant.waswa_data_auth, 'mint', lambda uid: 'token')
+    patch(assistant, '_call_model', model)
+    patch(assistant, '_needs_lookup', lambda m: True)
+    patch(assistant, '_prefetch_fleet', lambda m, data, client_uid=None: prefetch)
+    app = Flask(__name__)
+    app.register_blueprint(assistant.assistant_bp)
+    try:
+        app.test_client().post('/assistant/chat', json={'data': {'message': message}})
+    finally:
+        patch.restore()
+    return seen[0]
+
+
+def test_a_lookup_is_not_forced_again_when_the_data_is_already_there():
+    customer = {'audience': 'everyone', 'is_internal': False}
+    staff = {'audience': 'staff', 'is_internal': True, 'can_review': True,
+             'all_clients': True}
+    got = (['note'], [('fleet', 'unit_find(all, prefetched)', 1)])
+    failed = (['note'], [('fleet', 'unit_find(unavailable)', 1)])
+    nothing = ([], [])
+    assert _forcing(customer, 'how many cars do I have', got) is False
+    assert _forcing(customer, 'how many cars do I have', failed) is True
+    assert _forcing(customer, 'how many cars do I have', nothing) is True
+    # Staff naming no client: what was read is 3D's own account -> still forced.
+    assert _forcing(staff, 'how many vehicles do we have', got) is True
+    # Staff naming a client: the prefetch read that client -> not forced.
+    assert _forcing(staff, 'fleet of MTUzMDc1MDE2NDA0NTUyNjUy?', got) is False
+    # A customer (or staff without all-client access) naming another
+    # account: the prefetch read their OWN account -> still forced, so the
+    # tool result can say the other id was ignored (acceptance S2/S8).
+    assert _forcing(customer, 'show the fleet of MTUzMDc1MDE2NDA0NTUyNjUy', got) is True
+    limited_staff = dict(staff, all_clients=False)
+    assert _forcing(limited_staff, 'vehicles of MTUzMDc1MDE2NDA0NTUyNjUy?', got) is True
 
 
 if __name__ == '__main__':

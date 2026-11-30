@@ -66,6 +66,11 @@ LIVE_FEED_WAIT_S = 8
 LIVE_FEED_DEADLINE_S = 25
 LIVE_FEED_PARALLEL = 64
 
+# After Redis fails, live reads skip it for this long (straight to the live
+# feed, or "store down") instead of each waiting out the failed connection.
+REDIS_RETRY_AFTER_S = 60
+_redis_down_until = 0.0
+
 # A unit the feed did not answer for: not checked, unlike one it has nothing
 # for (absent from the snapshots).
 UNREAD = object()
@@ -142,13 +147,23 @@ def _feed_snapshots(imeis):
 def _snapshots(imeis):
     """{imei: snapshot dict}. Raises _LiveStoreDown when Redis cannot be read:
     an unreachable store must not be reported as a fleet with no positions.
-    With LIVE_FEED_URL set, the live feed is read instead."""
+    With LIVE_FEED_URL set, the live feed is read instead.
+
+    Once Redis has failed it is not tried again for REDIS_RETRY_AFTER_S:
+    every live read used to wait out the failed connection first."""
+    global _redis_down_until
+    if time.monotonic() < _redis_down_until:
+        if LIVE_FEED_URL:
+            return _feed_snapshots(imeis)
+        raise _LiveStoreDown('Redis unreachable (not retried for %d s)'
+                             % REDIS_RETRY_AFTER_S)
     out = {}
     for start in range(0, len(imeis), MGET_CHUNK):
         chunk = imeis[start:start + MGET_CHUNK]
         try:
             raw = _redis().mget(['device:location:%s' % imei for imei in chunk])
         except Exception as error:      # noqa: BLE001
+            _redis_down_until = time.monotonic() + REDIS_RETRY_AFTER_S
             if LIVE_FEED_URL:
                 log.info('fleet summary: Redis unreachable (%s); reading the live feed', error)
                 return _feed_snapshots(imeis)

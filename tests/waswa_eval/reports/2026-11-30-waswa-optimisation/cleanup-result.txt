@@ -1,0 +1,12 @@
+  run cleanup of 2026-11-30 Waswa test conversations
+  290 conversation(s), 516 message(s) recorded
+================================================================================
+
+  dll_waswa_evidence           message_uid                        657 row(s)
+  dll_waswa_transparency_log   message_uid                        6 row(s)
+  dll_waswa_transparency_log   conversation_uid                   1 row(s)
+  dll_waswa_messages           message_uid                        516 row(s)
+  dll_waswa_conversations      conversation_uid                   290 row(s)
+
+  evidence rows with no message: 0
+  committed.

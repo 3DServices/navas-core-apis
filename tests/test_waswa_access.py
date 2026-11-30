@@ -249,6 +249,18 @@ def test_each_fleet_result_says_whose_account_it_is():
         patch.restore()
 
 
+def test_an_account_id_put_in_a_search_gets_the_same_note():
+    customer = {'is_internal': False, 'is_admin': False, '_granted': set()}
+    client, patch, calls = _data_api(customer)
+    try:
+        out = _run(client, {'query': 'MTUzMDc1MDE2NDA0NTUyNjUy'}).get_json()['data']['result']
+        assert 'IGNORED' in out['account_note']
+        out = _run(client, {'query': 'UBF 364U'}).get_json()['data']['result']
+        assert 'account_note' not in out, 'a plate is not an account id'
+    finally:
+        patch.restore()
+
+
 def test_an_inactive_account_reads_no_fleet():
     client, patch, calls = _data_api(None, policy=None)
     try:
