@@ -203,6 +203,46 @@ def _audit_cross_client(scope, tool_name, arguments):
         current_app.logger.exception('waswa: cross-client audit write failed')
 
 
+def _clients_in(result):
+    """The client ids a fleet result says it read (staff cross-client reads)."""
+    if not isinstance(result, dict):
+        return set()
+    found = {str(result.get('client_uid') or '').strip()}
+    for unit in result.get('units') or []:
+        if isinstance(unit, dict):
+            found.add(str(unit.get('client_uid') or '').strip())
+    return {c for c in found if c}
+
+
+def _reads_named_clients(scope, result):
+    """True when the result names whose vehicles it holds and they are not
+    3D Services' own -- the 'this is 3D's own account' note would be wrong."""
+    return bool(isinstance(result, dict)
+                and (result.get('searched_all_clients')
+                     or _clients_in(result) - {scope.get('client_uid')}))
+
+
+def _audit_implicit_reads(scope, tool_name, arguments, result):
+    """Audit a staff read of other clients that named no client: a search
+    across every client, or a unit resolved in another client's fleet."""
+    others = sorted(_clients_in(result) - {scope.get('client_uid')})
+    searched = bool(result.get('searched_all_clients'))
+    if not others and not searched:
+        return
+    try:
+        log_audit_event(
+            actor=_account_uid(),
+            action='WASWA_CLIENT_SEARCH' if searched else 'WASWA_CLIENT_READ',
+            obj=(f'Waswa {tool_name} across all clients for '
+                 f'"{str(arguments.get("query") or "")[:40]}"' if searched
+                 else f'Waswa {tool_name} on client {others[0][:80]}'),
+            domain='AI', tenant_id=others[0] if len(others) == 1 else None,
+            meta={'tool': tool_name, 'clients': others[:20],
+                  'query': str(arguments.get('query') or '')[:80] or None})
+    except Exception:       # noqa: BLE001 - the audit write must not lose the answer
+        current_app.logger.exception('waswa: cross-client audit write failed')
+
+
 # An account id as people paste it: base64-style ('MTUzMDc1MDE2NDA0NTUyNjUy')
 # or a UUID -- letters AND digits, so plates and IMEIs never match.
 _ACCOUNT_ID = re.compile(
@@ -658,7 +698,13 @@ def run_tool(name):
                 return reply('error', 503, 'fleet_unavailable: %s' % error, '')
         else:
             result = waswa_fleet.dispatch(name, arguments, scope=scope)
-        note = _account_note(scope, requested)
+        if scope.get('is_staff') and not requested and isinstance(result, dict):
+            # A plate search across every client, or a unit found in another
+            # client's fleet: audited like any cross-client read, and the
+            # result already says whose vehicles they are.
+            _audit_implicit_reads(scope, name, arguments, result)
+        note = (None if _reads_named_clients(scope, result)
+                else _account_note(scope, requested))
         if note and isinstance(result, dict):
             result = dict(result, account_note=note)
         return reply('success', 200, 'OK', {'owner': 'fleet',

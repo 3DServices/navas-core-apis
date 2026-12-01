@@ -81,8 +81,11 @@ def source(name):
         return handle.read()
 
 
+# The engine files an alert under the VEHICLE's client, comparing the rule
+# owner's client (client_root) with it; see test_alert_ownership.py.
 eq('the geofence alert sweep files by client',
-   "client_root(cur, rule['owner_uid'] or unit['client'])" in source('alert_engine.py'), True)
+   "client_root(cur, rule['owner_uid'])" in source('alert_engine.py')
+   and 'owner, allowed = _alert_client(cur, rule, unit)' in source('alert_engine.py'), True)
 eq('POST /notifications/log files by client',
    'owner_uid = client_root(cur, owner_uid)' in source('events.py'), True)
 eq('the notifier files by client',

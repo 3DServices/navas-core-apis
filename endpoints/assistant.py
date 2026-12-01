@@ -669,11 +669,21 @@ def _prefetch_fleet(message, data, client_uid=None):
         _log('fleet prefetch failed: %s: %s', error.__class__.__name__, error)
         return notes, evidence
 
-    evidence.append(('fleet', f'unit_find({named or "all"}, prefetched)', 1))
-    notes.append(
-        "This account's own vehicles, read from the database just now — not "
-        "from the screen, and not from your training. Answer from these "
-        "figures:\n" + _for_model(found))
+    if found.get('searched_all_clients'):
+        # Staff with access to every client, a plate or IMEI and no client
+        # named: the match came from every client's fleet.
+        evidence.append(('fleet', f'unit_find({named}, prefetched, all clients)', 1))
+        notes.append(
+            "Vehicles matching what they named, searched across ALL clients "
+            "just now (staff). Each carries its client: say which client a "
+            "vehicle belongs to, and never present it as 3D Services' own:\n"
+            + _for_model(found))
+    else:
+        evidence.append(('fleet', f'unit_find({named or "all"}, prefetched)', 1))
+        notes.append(
+            "This account's own vehicles, read from the database just now — not "
+            "from the screen, and not from your training. Answer from these "
+            "figures:\n" + _for_model(found))
 
     # One named vehicle, unambiguous: fetch how it is doing too, since that is
     # what "why is it offline" and "where is it" both need.
@@ -1395,11 +1405,13 @@ def AssistantChat():
             #     and only the forced call (whose result says the id was
             #     ignored) stopped the model presenting their own vehicles as
             #     the other account's -- measured, acceptance S2/S8.
-            staff_without_client = (all_clients and not named_client)
+            # (A plate found across every client is the right account too.)
+            staff_without_client = (all_clients and not named_client and not any(
+                ref.endswith('all clients)') for _, ref, _ in fleet_evidence))
             names_other_account = (not all_clients
                                    and _named_client(user_message) is not None)
             prefetched = (not staff_without_client and not names_other_account
-                          and any(ref.endswith('prefetched)')
+                          and any(ref.endswith(('prefetched)', 'all clients)'))
                                   for _, ref, _ in fleet_evidence))
 
         for _round in range(_MAX_TOOL_ROUNDS):

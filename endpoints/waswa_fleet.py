@@ -156,15 +156,73 @@ def _units_of(client_uid):
     return out
 
 
+def _all_units():
+    """Every unit in the register, each with its client ('client').
+
+    Only for staff who may read every client (scope['is_staff']). Raises
+    FleetUnavailable, like _units_of, when the register cannot be read.
+    """
+    try:
+        session = _cassandra()
+    except Exception as error:      # noqa: BLE001
+        raise FleetUnavailable(str(error)) from error
+    if session is None:
+        raise FleetUnavailable('no Cassandra session')
+    try:
+        rows = session.execute(
+            "SELECT device_imei, device_name, device_car_make, device_car_model, "
+            "device_vin_number, device_billing_status, device_client "
+            "FROM dll_device_basic_data")
+    except Exception as error:      # noqa: BLE001
+        raise FleetUnavailable(str(error)) from error
+    return [{'imei': str(getattr(r, 'device_imei', '') or ''),
+             'name': str(getattr(r, 'device_name', '') or ''),
+             'make': str(getattr(r, 'device_car_make', '') or ''),
+             'model': str(getattr(r, 'device_car_model', '') or ''),
+             'vin': str(getattr(r, 'device_vin_number', '') or ''),
+             'billing_status': str(getattr(r, 'device_billing_status', '') or ''),
+             'client': str(getattr(r, 'device_client', '') or '')}
+            for r in rows if getattr(r, 'device_imei', None)]
+
+
+def _client_names(client_uids):
+    """{client_uid: client_name}; empty when the names cannot be read."""
+    uids = sorted({u for u in client_uids if u})
+    if not uids:
+        return {}
+    conn = None
+    try:
+        conn = _pg()
+        with conn.cursor() as cur:
+            cur.execute("SELECT client_uid, client_name FROM dll_client_accounts "
+                        "WHERE client_uid = ANY(%s)", (uids,))
+            return {str(u): n for u, n in cur.fetchall()}
+    except psycopg2.Error as error:
+        _warn('client names unreadable: %s', error)
+        return {}
+    finally:
+        if conn:
+            conn.close()
+
+
 def _owned(imei, scope, client_uid=None):
-    """The unit record, or None when it is not this caller's to see."""
+    """The unit record, or None when it is not this caller's to see.
+
+    Staff who may read every client and named no client: a unit not in the
+    account read is looked up across all clients, and the record carries its
+    'client' -- so "is UBF 364U online?" works without the client's id, and a
+    follow-up call that forgot client_uid still reads the right vehicle.
+    """
     target = _target_client(scope, client_uid)
-    if not target:
-        return None
     wanted = re.sub(r'\s+', '', str(imei or ''))
-    for unit in _units_of(target):
-        if unit['imei'] == wanted:
-            return unit
+    if target:
+        for unit in _units_of(target):
+            if unit['imei'] == wanted:
+                return dict(unit, client=target)
+    if (scope or {}).get('is_staff') and not str(client_uid or '').strip() and wanted:
+        for unit in _all_units():
+            if unit['imei'] == wanted:
+                return unit
     return None
 
 
@@ -470,7 +528,14 @@ def _summarise(trip):
 # ── Tools ───────────────────────────────────────────────────────────────────
 
 def unit_find(query=None, client_uid=None, scope=None):
-    """Which unit does the person mean? Matches plate, name, make/model or IMEI."""
+    """Which unit does the person mean? Matches plate, name, make/model or IMEI.
+
+    Staff who may read every client and named no client: a search (not a
+    listing) covers every client's units, each match with its client.
+    """
+    if ((scope or {}).get('is_staff') and not str(client_uid or '').strip()
+            and re.sub(r'[^a-z0-9]', '', str(query or '').lower())):
+        return _find_across_clients(query)
     target = _target_client(scope, client_uid)
     if not target:
         return {'found': False,
@@ -506,6 +571,32 @@ def unit_find(query=None, client_uid=None, scope=None):
     }
 
 
+def _find_across_clients(query):
+    needle = re.sub(r'[^a-z0-9]', '', str(query or '').lower())
+    matches = [u for u in _all_units()
+               if needle in re.sub(r'[^a-z0-9]', '',
+                                   f"{u['name']}{u['vin']}{u['make']}{u['model']}{u['imei']}".lower())]
+    names = _client_names(u['client'] for u in matches)
+    return {
+        'found': bool(matches),
+        'query': query,
+        'count': len(matches),
+        'ambiguous': len(matches) > 1,
+        'searched_all_clients': True,
+        'units': [{'imei': u['imei'], 'name': u['name'],
+                   'vehicle': ' '.join(x for x in (u['make'], u['model']) if x),
+                   'billing_status': u['billing_status'],
+                   'client_uid': u['client'] or None,
+                   'client_name': names.get(u['client']) or None}
+                  for u in matches[:10]],
+        'note': ('Searched every client. Give the client name with each match, and '
+                 "pass the match's client_uid to the next tool (unit_status, "
+                 'unit_trips, ...). If several match, ask which one.'
+                 if matches else None),
+        'reason': None if matches else 'no unit on any client matches that',
+    }
+
+
 def unit_status(imei=None, client_uid=None, scope=None):
     """Why a unit is or is not reporting, and where it was last — facts only.
 
@@ -520,6 +611,7 @@ def unit_status(imei=None, client_uid=None, scope=None):
         return {'found': False, 'reason': 'no such unit on this account'}
 
     status = {'found': True, 'imei': unit['imei'], 'name': unit['name'],
+              'client_uid': unit.get('client') or None,
               'vehicle': ' '.join(x for x in (unit['make'], unit['model']) if x),
               'billing_status': unit['billing_status'] or 'unrecorded'}
 

@@ -50,6 +50,7 @@ X-Service-Key), or let the app run it on a timer with ALERT_ENGINE_ENABLED=true.
 """
 
 import json
+import logging
 import os
 import uuid
 from datetime import datetime, timedelta
@@ -64,6 +65,8 @@ from . import location_store
 from .globals import reply, require_staff, log_audit_event
 from .notifier import parse_channels
 from .owner_root import client_root
+
+log = logging.getLogger(__name__)
 
 alerts_bp = Blueprint('alerts', __name__)
 
@@ -426,20 +429,56 @@ def unit_driver(cur, imei):
     return {'driver_uid': row['driver_uid'], 'full_name': row['full_name']}
 
 
+def _alert_client(cur, rule, unit):
+    """(client the alert would be filed under, may it be filed).
+
+    An alert about a vehicle belongs to the vehicle's CURRENT client. It used
+    to be filed under the rule owner's client, so a rule left attached to a
+    vehicle that now belongs to someone else (a transfer, a mistake) put that
+    vehicle's alerts -- its name, where it was, how fast -- in the wrong
+    customer's Alerts screen and in Waswa's answers. A rule may only alert on
+    a vehicle of its own client; a vehicle with no client yet keeps the old
+    behaviour (filed under the rule owner's client).
+    """
+    unit_client = str(unit.get('client') or '').strip()
+    rule_client = client_root(cur, rule['owner_uid']) if rule.get('owner_uid') else ''
+    if not unit_client:
+        return rule_client, True
+    if rule_client and rule_client != unit_client:
+        return unit_client, False
+    return unit_client, True
+
+
+_REFUSED_LOGGED = set()
+
+
 def write_alert(cur, rule, unit, alert, driver=None):
     """One row in the alerts list the console and the app read — filed under
-    the client (account_root), which is what they ask for, not under the
-    user who created the rule.
+    the client (account_root) the vehicle belongs to, which is what they ask
+    for, not under the user who created the rule.
+
+    Returns False, writing nothing, when the rule belongs to another client
+    than the vehicle (_alert_client), so no path can file one client's vehicle
+    under another; callers count that as refused, not sent.
 
     driver  {'driver_uid', 'full_name'} the alert is about; when None, the
             driver assigned to the unit right now (if any)."""
+    owner, allowed = _alert_client(cur, rule, unit)
+    if not allowed:
+        key = (rule.get('event_uid'), unit.get('imei'))
+        if key not in _REFUSED_LOGGED:
+            _REFUSED_LOGGED.add(key)
+            log.warning('alert refused: rule %s is attached to unit %s, which '
+                        'belongs to another client (%s)', rule.get('event_uid'),
+                        unit.get('imei'), owner)
+        return False
     values = [
         str(uuid.uuid4()), rule['event_uid'], rule['name'],
         unit['imei'], unit['name'], rule['condition'],
         alert['trigger_value'], alert.get('geozone_name') or '',
         alert.get('breach_type') or '',
         json.dumps(rule['channels']),
-        client_root(cur, rule['owner_uid'] or unit['client']),
+        owner,
     ]
     columns = ('notification_uid, event_uid, event_name, device_imei, device_name, '
                'condition, trigger_value, geozone_name, breach_type, alert_channels, '
@@ -452,6 +491,7 @@ def write_alert(cur, rule, unit, alert, driver=None):
     cur.execute(
         f"INSERT INTO dll_event_notifications ({columns}, is_read, date_triggered) "
         f"VALUES ({marks}, FALSE, NOW())", values)
+    return True
 
 
 # ── The sweep ────────────────────────────────────────────────────────────────
@@ -500,10 +540,11 @@ def sweep_unit(cur, session, unit, unit_rules, zones, now_local, live, summary,
 
     def deliver(rule, alerts):
         for alert in alerts:
+            if live and write_alert(cur, rule, unit, alert) is False:
+                _count(summary, 'alerts_refused', 'rule_of_another_client')
+                continue
             _count(summary, 'alerts_by_condition', rule['condition'])
             summary['alerts'] += 1
-            if live:
-                write_alert(cur, rule, unit, alert)
 
     for rule in unit_rules:
         condition = rule['condition']
@@ -702,8 +743,8 @@ def blocked_assignment_alerts(cur, client, driver, imei, reason):
     for rule in mine:
         for alert in conditions.blocked_assignment_alerts(
                 rule['config'], driver['full_name'], vehicle, reason):
-            write_alert(cur, rule, unit, alert, driver=who)
-            written += 1
+            if write_alert(cur, rule, unit, alert, driver=who) is not False:
+                written += 1
     return written
 
 
@@ -718,7 +759,8 @@ def run_alert_sweep(live=True):
         'rules': 0, 'rules_by_condition': {}, 'rules_not_checked': {},
         'units_checked': 0, 'units_no_new_positions': 0,
         'units_without_ignition_input': 0, 'first_seen': 0,
-        'alerts': 0, 'alerts_by_condition': {}, 'live': bool(live), 'errors': [],
+        'alerts': 0, 'alerts_by_condition': {}, 'alerts_refused': {},
+        'live': bool(live), 'errors': [],
     }
     from .devices import get_cassandra_session
 
@@ -846,8 +888,8 @@ def fuel_issue_alerts(cur, issue, profile):
                    'full_name': issue.get('driver_name')}
                   if issue.get('driver_uid') else None)
         for alert in alerts:
-            write_alert(cur, rule, unit, alert, driver=driver)
-            written += 1
+            if write_alert(cur, rule, unit, alert, driver=driver) is not False:
+                written += 1
     return written
 
 
