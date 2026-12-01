@@ -11,6 +11,7 @@ import base64
 from decimal import Decimal
 from flask import g
 from .globals import reply, require_permission, log_audit_event
+from .resources import create_client_default
 import base64
 
 clients_bp = Blueprint('clients', __name__)
@@ -34,6 +35,8 @@ def new_client():
             with dbconnect:
                 with dbconnect.cursor() as cursor:
                     cursor.execute("INSERT INTO dll_client_accounts VALUES(%s, %s, %s, %s, %s, %s)", (ClientLocal_UID, ClientName, ClientEmail, datetime.datetime.now().date(), ClientOwner, ClientOwner,))
+                    # Every client starts with a Default resource (see resources.py).
+                    create_client_default(cursor, ClientLocal_UID)
 
                     log_audit_event(
                         actor=g.current_user['account_uid'],

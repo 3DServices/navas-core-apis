@@ -39,6 +39,7 @@ from flask import Blueprint, current_app, g, request
 
 from .globals import (reply, require_auth, log_audit_event,
                       is_customer_account)
+from .resources import tag_new_user
 
 team_bp = Blueprint('team_bp', __name__)
 _log = logging.getLogger('team')
@@ -220,6 +221,8 @@ def team_add():
                      datetime.datetime.now().date(), email, user['account_uid'], username,
                      hashed, name, 'no', 'no', 'no',
                      'column_deprecated_use_billing_type_instead', '0'))
+                # New team members start on the account's Default resource.
+                tag_new_user(cur, user['account_root'], new_uid, user['account_uid'])
         finally:
             conn.close()
         _audit(user, 'TEAM_USER_ADDED', f"Added {name} ({username}) as {TEAM_ROLES[role]}",

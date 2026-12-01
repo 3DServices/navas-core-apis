@@ -14,6 +14,7 @@ import logging
 from decimal import Decimal
 from .globals import (reply, require_permission, require_permission_or_self,
                       require_auth, log_audit_event)
+from .resources import tag_new_user
 import uuid
 from . import profile_rules
 import requests
@@ -123,6 +124,8 @@ def create_user():
                         UserID = str(uuid.uuid4())
 
                         cursor.execute("INSERT INTO dll_access_relay VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s, %s)", (RootAccount, UserID, AccountType, AccountRole, 'active', datetime.datetime.now().date(), AccountEmail, UserCreating, Username, Password, AccountName, 'no', 'no', 'no', BillingType, '0',))
+                        # A client's new user starts on its Default resource (resources.py).
+                        tag_new_user(cursor, RootAccount, UserID, UserCreating)
                         
                         data_created = {
                             "account_uid": UserID
@@ -195,6 +198,7 @@ def create_sp_user():
                         UserID = str(uuid.uuid4())
 
                         cursor.execute("INSERT INTO dll_access_relay VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s, %s, %s)", (RootAccount, UserID, AccountType, AccountRole, 'active', datetime.datetime.now().date(), AccountEmail, UserCreating, Username, Password, AccountName, 'no', 'no', 'no', BillingType, '0', str(ServiceProviderUID),))
+                        tag_new_user(cursor, RootAccount, UserID, UserCreating)
                         
                         data_created = {
                             "account_uid": UserID
