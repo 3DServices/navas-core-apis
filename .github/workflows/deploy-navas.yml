@@ -1,0 +1,82 @@
+# Every push to main is checked, then deployed to the NAVAS server
+# (navas-core-server, 165.232.128.208) as the narvas-apis program.
+#
+# The runner never copies code to the server. It asks the server to deploy
+# one commit; the server fetches main from GitHub itself, refuses anything
+# not on main, boots the commit on a spare port first, and rolls back on its
+# own if the live API is not healthy after the swap. See deploy/README.md.
+#
+# Needs one repository secret: NAVAS_DEPLOY_SSH_KEY, the private half of the
+# key whose public half sits in root's authorized_keys behind a forced command.
+
+name: Deploy to NAVAS
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# One deploy at a time. A push that lands while a deploy runs waits; if
+# several pile up, only the newest is deployed.
+concurrency:
+  group: deploy-navas-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"   # the server runs 3.12.7
+
+      - name: Compile every Python file
+        run: python -m compileall -q -x '/(reports-cdn|\.kilo|\.mlflow)/' .
+
+      - name: Lint for syntax-level errors (blocks the deploy)
+        run: >
+          pipx run ruff==0.17.6 check --select E9,F63,F7 --target-version py312
+          --output-format github --exclude reports-cdn,.kilo,.mlflow .
+
+      - name: Report undefined names (does not block)
+        run: >
+          pipx run ruff==0.17.6 check --select F821,F822,F823 --target-version py312
+          --output-format github --exit-zero --exclude reports-cdn,.kilo,.mlflow .
+
+  deploy:
+    name: Deploy
+    needs: check
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment:
+      name: production
+    steps:
+      - name: Deploy ${{ github.sha }} to the NAVAS server
+        env:
+          DEPLOY_KEY: ${{ secrets.NAVAS_DEPLOY_SSH_KEY }}
+          NAVAS_HOST: 165.232.128.208
+          NAVAS_HOST_KEY: 165.232.128.208 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAII4XeFS918KRPI98j7eLyz53wpS4ENDyG6JAbGeEgztS
+        run: |
+          if [ -z "$DEPLOY_KEY" ]; then
+            echo "::error::The NAVAS_DEPLOY_SSH_KEY repository secret is not set."
+            exit 1
+          fi
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/navas_deploy
+          chmod 600 ~/.ssh/navas_deploy
+          printf '%s\n' "$NAVAS_HOST_KEY" > ~/.ssh/known_hosts
+          ssh -i ~/.ssh/navas_deploy -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+              -o ServerAliveInterval=30 -o ServerAliveCountMax=10 \
+              "root@$NAVAS_HOST" "deploy $GITHUB_SHA"
+
+      - name: Remove the key
+        if: always()
+        run: rm -f ~/.ssh/navas_deploy
