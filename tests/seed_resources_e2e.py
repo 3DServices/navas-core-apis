@@ -35,7 +35,8 @@ def wipe(cur):
     cur.execute("DELETE FROM dll_geozones WHERE geozone_uid LIKE 'e2e_%'")
     cur.execute("DELETE FROM dll_geozone_groups WHERE group_uid LIKE 'e2e_%'")
     cur.execute("DELETE FROM dll_device_events WHERE event_local_uid LIKE 'e2e_%'")
-    cur.execute("DELETE FROM dll_access_relay WHERE account_uid LIKE 'e2e_%'")
+    cur.execute("DELETE FROM dll_access_relay WHERE account_uid LIKE 'e2e_%' "
+                "OR account_root LIKE 'e2e_%' OR log_username LIKE 'e2e.%'")
     cur.execute("DELETE FROM dll_client_accounts WHERE client_uid LIKE 'e2e_%'")
 
 
@@ -68,5 +69,10 @@ if __name__ == '__main__':
         wipe(cur)
         if '--wipe' not in sys.argv:
             seed(cur)
+            # The production rollout: a Default resource per client, every user on it.
+            here = os.path.dirname(os.path.abspath(__file__))
+            for name in ('045_resources.sql', '065_default_resources.sql'):
+                with open(os.path.join(here, '..', 'database', 'migrations', name), encoding='utf-8') as fh:
+                    cur.execute(fh.read())
     conn.close()
     print('wiped' if '--wipe' in sys.argv else f'seeded; password for every e2e user: {PASSWORD}')

@@ -1,0 +1,51 @@
+#!/bin/bash
+#
+# navas-api-deploy-gate -- the only thing the CI deploy key can run.
+#
+# Installed as the forced command of that key in root's authorized_keys:
+#
+#   restrict,command="/usr/local/sbin/navas-api-deploy-gate" ssh-ed25519 AAAA... navas-api-ci-deploy
+#
+# Whatever the client asks to run arrives in SSH_ORIGINAL_COMMAND and is only
+# ever matched against two shapes:
+#
+#   deploy <40-hex sha>    deploy that commit (it must be on main; checked by
+#                          the deploy script after it fetches from GitHub)
+#   status                 print what is live
+#
+# The deploy runs in its own session and writes to its own log, which this
+# script streams back. If the CI runner disconnects half way, the deploy
+# carries on to the end (including any rollback) instead of dying mid-swap.
+
+set -uo pipefail
+
+DEPLOY=/usr/local/sbin/navas-api-deploy
+RUNS=/var/lib/navas-api-deploy/runs
+
+read -r verb arg extra <<<"${SSH_ORIGINAL_COMMAND:-}" || true
+
+case "${verb:-}" in
+  status)
+    [[ -z ${arg:-} ]] || { echo "refused: 'status' takes no arguments" >&2; exit 2; }
+    exec "$DEPLOY" status
+    ;;
+  deploy)
+    if [[ ! ${arg:-} =~ ^[0-9a-f]{40}$ || -n ${extra:-} ]]; then
+      echo "refused: expected 'deploy <40-character commit sha>'" >&2
+      exit 2
+    fi
+    mkdir -p "$RUNS"
+    find "$RUNS" -name '*.log' -mtime +30 -delete 2>/dev/null || true
+    run_log="$RUNS/$(date -u +%Y%m%dT%H%M%SZ)-${arg:0:12}.log"
+    : >"$run_log"
+    setsid "$DEPLOY" deploy "$arg" --trigger github-actions </dev/null >>"$run_log" 2>&1 &
+    pid=$!
+    tail -n +1 -F --pid="$pid" "$run_log" 2>/dev/null
+    wait "$pid"
+    exit $?
+    ;;
+  *)
+    echo "refused: this key may only run 'deploy <sha>' or 'status'" >&2
+    exit 2
+    ;;
+esac

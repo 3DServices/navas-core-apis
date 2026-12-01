@@ -1,0 +1,371 @@
+#!/bin/bash
+#
+# navas-api-deploy -- put a commit of navas-core-apis live on the NAVAS server.
+#
+#   navas-api-deploy deploy <sha|main> [--trigger <who>]   deploy a commit of main
+#   navas-api-deploy check  <sha|main>                      everything up to the swap, then stop
+#   navas-api-deploy rollback                               restore the tree from before the last deploy
+#   navas-api-deploy status                                 what is live, and the last deploys
+#
+# What a deploy does, in order. Production is not touched until step 5, and
+# any failure after that puts the previous tree back by itself.
+#
+#   1. Fetch main from GitHub HERE, on the server. A commit that is not on
+#      main is refused, so whoever triggers a deploy can only choose WHICH
+#      commit of main goes live -- never supply code.
+#   2. Skip if that commit, or a newer one, is already live.
+#   3. Export the commit to a staging directory and byte-compile it.
+#   4. Preflight: boot it under gunicorn on a spare loopback port with the
+#      production .env and every background job switched off, and wait for
+#      /metrics/health. A missing package, a missing env var or an import
+#      error stops the deploy here.
+#   5. Snapshot the live tree, rsync the new one over it (runtime data is
+#      never touched: .env, reports-cdn/, uploads/, knowledge uploads, backups).
+#   6. HUP gunicorn: new workers start on the new code while the old ones
+#      finish their requests. Wait until every old worker is gone.
+#   7. Health-check the live port. If it fails: restore the snapshot,
+#      restart the program, and exit non-zero.
+#
+# Database migrations are NOT run. New migration files are reported as
+# warnings so whoever merged them applies them by hand, as before.
+#
+# Every setting below can be overridden from the environment for testing.
+# The CI key cannot do that: its forced command (navas-api-deploy-gate)
+# passes no environment through.
+
+set -Eeuo pipefail
+umask 022
+
+APP_DIR=${NAVAS_APP_DIR:-/var/www/Frontend_API}
+PROGRAM=${NAVAS_PROGRAM:-narvas-apis}
+PORT=${NAVAS_PORT:-4545}
+PREFLIGHT_PORT=${NAVAS_PREFLIGHT_PORT:-4547}
+REPO_URL=${NAVAS_REPO_URL:-https://github.com/3DServices/navas-core-apis.git}
+BRANCH=${NAVAS_BRANCH:-main}
+STATE_DIR=${NAVAS_STATE_DIR:-/var/lib/navas-api-deploy}
+BACKUP_DIR=${NAVAS_BACKUP_DIR:-/var/backups/navas-api}
+KEEP_SNAPSHOTS=${NAVAS_KEEP_SNAPSHOTS:-10}
+GUNICORN=${NAVAS_GUNICORN:-/usr/bin/gunicorn}
+PYTHON=${NAVAS_PYTHON:-/usr/bin/python3}
+HISTORY="$STATE_DIR/history.log"
+REPO="$STATE_DIR/repo.git"
+STAGE="$STATE_DIR/stage"
+MARKER="$APP_DIR/.deployed"
+HEALTH_PATH=/metrics/health
+
+# Paths in the live tree that belong to the server, not to git. rsync neither
+# writes nor deletes anything matching these.
+RSYNC_FILTERS=(
+  --exclude=/.env --exclude='/.env.*'
+  --exclude=/.deployed
+  --exclude=/reports-cdn/
+  --exclude=uploads/
+  --exclude=/database/knowledge/uploads/
+  --exclude=__pycache__/
+  --exclude=/endpoints-old/
+  --exclude='*.bak' --exclude='*.bak.*'
+  --exclude=/.venv/ --exclude=/.mlflow/ --exclude=/.kilo/
+  --exclude=/.b5_capture.json
+)
+
+log()  { printf '%s  %s\n' "$(date -u '+%Y-%m-%d %H:%M:%S')" "$*"; }
+warn() { printf '::warning::%s\n' "$*" >&2; }
+die()  { printf '::error::%s\n' "$*" >&2; exit 1; }
+
+health_ok() {
+  local port=$1 code
+  code=$(curl -s -o /dev/null -m 3 -w '%{http_code}' "http://127.0.0.1:${port}${HEALTH_PATH}" || true)
+  [[ $code == 200 ]]
+}
+
+# Three healthy answers in a row within `seconds` of wall-clock time.
+wait_healthy() {
+  local port=$1 seconds=$2 streak=0 end=$((SECONDS + $2))
+  while ((SECONDS < end)); do
+    if health_ok "$port"; then
+      streak=$((streak + 1))
+      if ((streak >= 3)); then return 0; fi
+    else
+      streak=0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+master_pid() {
+  local pid
+  pid=$(supervisorctl pid "$PROGRAM" 2>/dev/null || true)
+  [[ $pid =~ ^[0-9]+$ && $pid != 0 ]] && kill -0 "$pid" 2>/dev/null && echo "$pid"
+}
+
+err_log_path() {
+  grep -h -A30 "^\[program:${PROGRAM}\]" /etc/supervisor/conf.d/*.conf 2>/dev/null |
+    awk -F= '/^\[/{if (seen) exit} /^\[program:/{seen=1} /^stderr_logfile *=/{gsub(/ /,"",$2); print $2; exit}'
+}
+
+deployed_sha() { [[ -f $MARKER ]] && awk 'NR==1{print $1}' "$MARKER" || true; }
+
+fetch_main() {
+  if [[ ! -d $REPO ]]; then
+    log "cloning $REPO_URL"
+    git clone --quiet --bare "$REPO_URL" "$REPO"
+  fi
+  timeout 180 git -C "$REPO" fetch --quiet --prune "$REPO_URL" "+refs/heads/${BRANCH}:refs/heads/${BRANCH}"
+}
+
+resolve_target() {
+  local want=$1 sha
+  if [[ $want == "$BRANCH" ]]; then
+    sha=$(git -C "$REPO" rev-parse "refs/heads/${BRANCH}")
+  elif [[ $want =~ ^[0-9a-f]{40}$ ]]; then
+    sha=$want
+    git -C "$REPO" cat-file -e "${sha}^{commit}" 2>/dev/null ||
+      die "commit $sha is not on ${BRANCH} of $REPO_URL; only commits of ${BRANCH} are deployed"
+    git -C "$REPO" merge-base --is-ancestor "$sha" "refs/heads/${BRANCH}" ||
+      die "commit $sha is not on ${BRANCH}; only commits of ${BRANCH} are deployed"
+  else
+    die "expected a 40-character commit sha or '${BRANCH}', got '$want'"
+  fi
+  echo "$sha"
+}
+
+build_stage() {
+  local sha=$1
+  rm -rf "$STAGE"
+  mkdir -p "$STAGE"
+  git -C "$REPO" archive "$sha" | tar -x -C "$STAGE"
+  log "exported $sha ($(find "$STAGE" -type f | wc -l) files)"
+  if ! "$PYTHON" -m compileall -q -x '/(reports-cdn|\.kilo|\.mlflow)/' "$STAGE" >"$STATE_DIR/compile.log" 2>&1; then
+    tail -n 30 "$STATE_DIR/compile.log" | sed 's/^/    /' >&2
+    die "byte-compilation failed (syntax error); nothing was deployed"
+  fi
+}
+
+preflight() {
+  local plog="$STATE_DIR/preflight.log" pid ok=1
+  if ss -Htln "sport = :${PREFLIGHT_PORT}" | grep -q .; then
+    die "preflight port ${PREFLIGHT_PORT} is already in use; nothing was deployed"
+  fi
+  install -m 600 "$APP_DIR/.env" "$STAGE/.env"
+  log "preflight: booting the new code on 127.0.0.1:${PREFLIGHT_PORT} (background jobs off)"
+  (
+    exec 9>&-
+    cd "$STAGE"
+    exec env TOKEN_USAGE_SNAPSHOT_ENABLED=false ALERT_ENGINE_ENABLED=false \
+      AUTO_RENEW_ENABLED=false DB_POOL=off \
+      "$GUNICORN" --workers 1 --threads 2 --worker-class gthread --timeout 60 \
+      --bind "127.0.0.1:${PREFLIGHT_PORT}" app:app
+  ) >"$plog" 2>&1 &
+  pid=$!
+  if wait_healthy "$PREFLIGHT_PORT" 90; then ok=0; fi
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  rm -f "$STAGE/.env"
+  if ((ok != 0)); then
+    log "preflight log (last 40 lines):"
+    tail -n 40 "$plog" | sed 's/^/    /'
+    die "preflight failed: the new code did not answer ${HEALTH_PATH}; nothing was deployed"
+  fi
+  log "preflight passed"
+}
+
+snapshot_live() {
+  local old=$1 dir
+  dir="$BACKUP_DIR/$(date -u +%Y%m%dT%H%M%SZ)-${old:-unknown}"
+  mkdir -p "$dir"
+  rsync -a --delete "${RSYNC_FILTERS[@]}" "$APP_DIR/" "$dir/"
+  [[ -n $old ]] && echo "$old" >"$dir/.snapshot-of"
+  echo "$dir"
+}
+
+restore_snapshot() {
+  local dir=$1
+  log "restoring $dir"
+  rsync -a --checksum --delete "${RSYNC_FILTERS[@]}" --exclude=/.snapshot-of "$dir/" "$APP_DIR/"
+  if [[ -f $dir/.snapshot-of ]]; then
+    printf '%s %s rollback\n' "$(cat "$dir/.snapshot-of")" "$(date -u +%FT%TZ)" >"$MARKER"
+  else
+    rm -f "$MARKER"
+  fi
+  supervisorctl restart "$PROGRAM" >/dev/null
+}
+
+prune_snapshots() {
+  find "$BACKUP_DIR" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort -r |
+    tail -n +$((KEEP_SNAPSHOTS + 1)) | while read -r d; do rm -rf "${BACKUP_DIR:?}/$d"; done
+}
+
+RELOAD_ERRLOG=
+RELOAD_OFFSET=0
+
+reload_log_since() {
+  [[ -n $RELOAD_ERRLOG && -f $RELOAD_ERRLOG ]] && tail -c +$((RELOAD_OFFSET + 1)) "$RELOAD_ERRLOG"
+}
+
+show_reload_log() {
+  reload_log_since | grep -v 'kafka' | tail -n 30 | sed 's/^/    /' || true
+}
+
+# HUP gunicorn, then watch it for up to two minutes of wall-clock time.
+# Fails fast if the master dies or gunicorn logs a worker boot failure.
+# Succeeds only once every old worker is gone, the new ones have stayed up
+# for 10 s, and the live port has answered healthy five times in a row.
+reload_and_verify() {
+  local master old_workers workers cur p gone start replaced=0 replaced_at=0 streak=0
+  master=$(master_pid) || die "$PROGRAM is not running; refusing to deploy over a stopped service"
+  old_workers=$(pgrep -P "$master" | sort)
+  workers=$(wc -w <<<"$old_workers")
+  RELOAD_ERRLOG=$(err_log_path)
+  [[ -n $RELOAD_ERRLOG && -f $RELOAD_ERRLOG ]] && RELOAD_OFFSET=$(stat -c %s "$RELOAD_ERRLOG")
+
+  log "reloading $PROGRAM (gunicorn master $master, $workers workers)"
+  supervisorctl signal HUP "$PROGRAM" >/dev/null
+  start=$SECONDS
+
+  while ((SECONDS - start < 120)); do
+    sleep 1
+    if ! kill -0 "$master" 2>/dev/null; then
+      log "gunicorn master exited during the reload:"
+      show_reload_log
+      return 1
+    fi
+    if reload_log_since | grep -Eq 'Worker failed to boot|Exception in worker process'; then
+      log "a new worker failed:"
+      show_reload_log
+      return 1
+    fi
+    if ((replaced == 0)); then
+      cur=$(pgrep -P "$master" | sort)
+      gone=1
+      for p in $old_workers; do
+        if grep -qx "$p" <<<"$cur"; then gone=0; fi
+      done
+      if ((gone == 1 && $(wc -w <<<"$cur") >= workers)); then
+        replaced=1
+        replaced_at=$SECONDS
+      fi
+      continue
+    fi
+    if health_ok "$PORT"; then streak=$((streak + 1)); else streak=0; fi
+    if ((streak >= 5 && SECONDS - replaced_at >= 10)); then
+      log "all $workers workers replaced; ${HEALTH_PATH} healthy"
+      return 0
+    fi
+  done
+  if ((replaced == 0)); then
+    log "old workers were still running after 120 s"
+  else
+    log "${HEALTH_PATH} on :$PORT was not steadily healthy within 120 s"
+  fi
+  show_reload_log
+  return 1
+}
+
+report_followups() {
+  local old=$1 new=$2 added
+  [[ -n $old ]] && git -C "$REPO" cat-file -e "${old}^{commit}" 2>/dev/null || return 0
+  added=$(git -C "$REPO" diff --name-only --diff-filter=A "$old" "$new" -- database/migrations/ 'run_migration_*.py' || true)
+  if [[ -n $added ]]; then
+    while read -r f; do warn "new migration file, NOT applied automatically: $f"; done <<<"$added"
+  fi
+  git -C "$REPO" diff --quiet "$old" "$new" -- requirements.txt ||
+    warn "requirements.txt changed. Preflight proved the app imports, but check any new pin against the server's packages."
+}
+
+cmd_deploy() {
+  local want=$1 trigger=$2 check_only=$3 sha cur snap
+  fetch_main
+  sha=$(resolve_target "$want")
+  cur=$(deployed_sha)
+  log "target $sha ($(git -C "$REPO" log -1 --format='%an: %s' "$sha"))"
+  log "live   ${cur:-unknown (never deployed by this script)}"
+
+  if [[ $check_only == 0 && -n $cur ]]; then
+    if [[ $cur == "$sha" ]]; then
+      log "already live; nothing to do"
+      return 0
+    fi
+    if git -C "$REPO" cat-file -e "${cur}^{commit}" 2>/dev/null &&
+      git -C "$REPO" merge-base --is-ancestor "$sha" "$cur"; then
+      log "a newer commit ($cur) is already live; skipping this older one"
+      return 0
+    fi
+  fi
+
+  build_stage "$sha"
+  preflight
+  if [[ $check_only == 1 ]]; then
+    log "check passed; production was not touched"
+    return 0
+  fi
+
+  snap=$(snapshot_live "$cur")
+  log "snapshot of the live tree: $snap"
+  rsync -a --checksum --delete "${RSYNC_FILTERS[@]}" "$STAGE/" "$APP_DIR/"
+  printf '%s %s %s\n' "$sha" "$(date -u +%FT%TZ)" "$trigger" >"$MARKER"
+  log "synced the new tree into $APP_DIR"
+
+  if ! reload_and_verify; then
+    restore_snapshot "$snap"
+    if wait_healthy "$PORT" 90; then
+      printf '%s %s FAILED-rolled-back %s %s\n' "$(date -u +%FT%TZ)" "$sha" "$trigger" "$snap" >>"$HISTORY"
+      die "deploy of $sha failed after the swap; the previous tree was restored and is healthy"
+    fi
+    printf '%s %s FAILED-rollback-unhealthy %s %s\n' "$(date -u +%FT%TZ)" "$sha" "$trigger" "$snap" >>"$HISTORY"
+    die "deploy of $sha failed AND the restored tree is not healthy -- check 'supervisorctl status $PROGRAM' now"
+  fi
+
+  printf '%s %s ok %s %s\n' "$(date -u +%FT%TZ)" "$sha" "$trigger" "$snap" >>"$HISTORY"
+  report_followups "$cur" "$sha"
+  prune_snapshots
+  log "deployed $sha"
+}
+
+cmd_rollback() {
+  local snap
+  snap=$(find "$BACKUP_DIR" -mindepth 1 -maxdepth 1 -type d | sort | tail -n 1)
+  [[ -n $snap ]] || die "no snapshot in $BACKUP_DIR"
+  restore_snapshot "$snap"
+  wait_healthy "$PORT" 90 || die "restored $snap but ${HEALTH_PATH} is not healthy"
+  printf '%s %s manual-rollback - %s\n' "$(date -u +%FT%TZ)" "$(deployed_sha)" "$snap" >>"$HISTORY"
+  log "rolled back to $snap; live is now $(deployed_sha)"
+}
+
+cmd_status() {
+  echo "live:  $(cat "$MARKER" 2>/dev/null || echo 'unknown (never deployed by this script)')"
+  echo "last deploys:"
+  tail -n 10 "$HISTORY" 2>/dev/null | sed 's/^/  /' || echo "  none"
+}
+
+main() {
+  local verb=${1:-} target=${2:-} trigger=manual
+  shift $(($# > 2 ? 2 : $#))
+  while (($#)); do
+    case $1 in
+      --trigger) trigger=${2:-manual}; shift 2 ;;
+      *) die "unknown option $1" ;;
+    esac
+  done
+  mkdir -p "$STATE_DIR" "$BACKUP_DIR"
+
+  case $verb in
+    status) cmd_status; return ;;
+    deploy | check | rollback) ;;
+    *) echo "usage: $0 {deploy <sha|main>|check <sha|main>|rollback|status}" >&2; exit 2 ;;
+  esac
+
+  exec 9>"$STATE_DIR/lock"
+  if ! flock -n 9; then
+    log "another deploy is running; waiting for it"
+    flock -w 1200 9 || die "gave up waiting for the other deploy after 20 minutes"
+  fi
+
+  case $verb in
+    deploy)   [[ -n $target ]] || die "deploy needs a commit sha or '${BRANCH}'"; cmd_deploy "$target" "$trigger" 0 ;;
+    check)    [[ -n $target ]] || die "check needs a commit sha or '${BRANCH}'";  cmd_deploy "$target" "$trigger" 1 ;;
+    rollback) cmd_rollback ;;
+  esac
+}
+
+main "$@"
