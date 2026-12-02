@@ -10,7 +10,7 @@ from flask import current_app
 import base64
 from decimal import Decimal
 from .globals import reply
-from .globals import require_auth, log_audit_event
+from .globals import require_auth, log_audit_event, require_team_can_change
 from flask import g
 import logging
 import psycopg2.errors
@@ -23,6 +23,52 @@ from .resources import resource_policy
 
 
 geozones_bp = Blueprint('GeoZones', __name__)
+
+
+def _zone_list(raw):
+    """dll_geozone_attachments.attached_geozones as a list of uids."""
+    try:
+        value = json.loads(raw) if isinstance(raw, str) else (raw or [])
+    except (TypeError, ValueError):
+        return []
+    return [str(z) for z in value] if isinstance(value, list) else []
+
+
+def unlink_zone(cursor, zone_uid):
+    """Take a geofence out of every vehicle's attachments and every
+    entry/exit alert rule's zones. Returns what changed, including the rules
+    left with no geofence at all (they can't alert until one is chosen).
+    Used when a geofence is deleted, and by scripts/clean_deleted_geofences.py.
+    """
+    zone_uid = str(zone_uid)
+    vehicles = []
+    cursor.execute("SELECT device_imei, attached_geozones FROM dll_geozone_attachments")
+    for imei, raw in cursor.fetchall():
+        zones = _zone_list(raw)
+        if zone_uid in zones:
+            vehicles.append(str(imei))
+            cursor.execute("UPDATE dll_geozone_attachments SET attached_geozones=%s WHERE device_imei=%s",
+                           (json.dumps([z for z in zones if z != zone_uid]), imei))
+    rules, emptied = [], []
+    cursor.execute("SELECT event_local_uid, event_display_name, event_condition_value "
+                   "FROM dll_device_events WHERE LOWER(event_condition) = 'geofence_breach'")
+    for uid, name, raw in cursor.fetchall():
+        try:
+            config = json.loads(raw) if isinstance(raw, str) else raw
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(config, dict) or not isinstance(config.get('zones'), list):
+            continue
+        if zone_uid not in [str(z) for z in config['zones']]:
+            continue
+        config['zones'] = [z for z in config['zones'] if str(z) != zone_uid]
+        cursor.execute("UPDATE dll_device_events SET event_condition_value=%s WHERE event_local_uid=%s",
+                       (json.dumps(config), uid))
+        rules.append(str(uid))
+        if not config['zones']:
+            emptied.append({'event_uid': str(uid), 'event_name': name})
+    return {'vehicles_detached': vehicles, 'rules_updated': rules,
+            'rules_without_geofence': emptied}
 
 _HEX_COLOR = re.compile(r'^#[0-9A-Fa-f]{6}$')
 
@@ -82,6 +128,7 @@ def _shape_error_reply(error):
     return reply('error', 500, text, "")
 
 @geozones_bp.route("/geozones/create", methods=["POST"])
+@require_team_can_change('geofences')
 def CreateGezone():
     
     try:
@@ -149,6 +196,7 @@ def CreateGezone():
     
 
 @geozones_bp.route("/geozones/<string:geozone_id>/update", methods=["PUT"])
+@require_team_can_change('geofences')
 def UpdateGeozone(geozone_id):
 
     try:
@@ -199,6 +247,7 @@ def UpdateGeozone(geozone_id):
     
 
 @geozones_bp.route("/geozones/<string:geozone_id>/category", methods=["PUT"])
+@require_team_can_change('geofences')
 @require_auth
 def set_geozone_category(geozone_id):
     """Set what a geofence is for: general, depot, customer or restricted.
@@ -381,6 +430,7 @@ def GetGeoZone(owner_uid, access_level):
 
 
 @geozones_bp.route("/geozones/<string:geozone_id>/attach", methods=["POST"])
+@require_team_can_change('geofences')
 def AttachDevices(geozone_id):
 
     try:
@@ -390,38 +440,40 @@ def AttachDevices(geozone_id):
         _GeozoneID = str(geozone_id)
         _devicesList = _dataPayload['data']['devices']
 
-        if(len(_GeozoneID) > 5) and (len(_devicesList) > 0):
+        if(len(_GeozoneID) > 5) and isinstance(_devicesList, list) and (len(_devicesList) > 0):
 
+            # Every vehicle in the list is handled. It used to stop at the
+            # first one already attached and answer "Geozone Already
+            # Attached", silently skipping the rest. An attached vehicle is
+            # watched at this geofence by its entry/exit alert rules
+            # (alert_engine.geofence_rules_for_unit).
+            outcome = {'attached': [], 'already_attached': []}
             with _dbconnect:
                 with _dbconnect.cursor() as cursor:
-                    
-                    for _device in _devicesList:
+                    cursor.execute("SELECT 1 FROM dll_geozones WHERE geozone_uid=%s", (_GeozoneID,))
+                    if cursor.fetchone() is None:
+                        return reply('error', 404, "Geozone Not Found", "")
 
-                        cursor.execute("SELECT attached_geozones FROM dll_geozone_attachments WHERE device_imei=%s", (str(_device),))
+                    for _device in dict.fromkeys(str(d) for d in _devicesList):
+
+                        cursor.execute("SELECT attached_geozones FROM dll_geozone_attachments WHERE device_imei=%s", (_device,))
 
                         if(cursor.rowcount == 0):
-                            _attachList = []
-                            _attachList.append(_GeozoneID)
-                            _attachedListObject = json.dumps(_attachList)
-                            cursor.execute("INSERT INTO dll_geozone_attachments (device_imei, attached_geozones) VALUES(%s, %s);", (_device, str(_attachedListObject),))
+                            cursor.execute("INSERT INTO dll_geozone_attachments (device_imei, attached_geozones) VALUES(%s, %s);",
+                                           (_device, json.dumps([_GeozoneID])))
+                            outcome['attached'].append(_device)
+                            continue
 
-                        elif(cursor.rowcount == 1):
-                            _dataTunnelBelt = cursor.fetchone()
-                            _existingList = _dataTunnelBelt[0]
-                            _ZonesList = json.loads(_existingList)
+                        _ZonesList = _zone_list(cursor.fetchone()[0])
+                        if _GeozoneID in _ZonesList:
+                            outcome['already_attached'].append(_device)
+                            continue
+                        _ZonesList.append(_GeozoneID)
+                        cursor.execute("UPDATE dll_geozone_attachments SET attached_geozones=%s WHERE device_imei=%s",
+                                       (json.dumps(_ZonesList), _device))
+                        outcome['attached'].append(_device)
 
-                            if(_GeozoneID not in _ZonesList):
-
-                                _ZonesList.append(_GeozoneID)
-                                _UpdatedList = json.dumps(_ZonesList)
-
-                                cursor.execute("UPDATE dll_geozone_attachments SET attached_geozones=%s WHERE device_imei=%s", (_UpdatedList, str(_device),))
-
-
-                            else:
-                                return reply('success', 200, "Geozone Already Attached", "")
-
-                    return reply('success', 200, "Geozone Attached", "")
+            return reply('success', 200, "Geozone Attached", outcome)
 
         else:
             return reply('error', 400, "Some Data Is Missing", "")
@@ -431,6 +483,7 @@ def AttachDevices(geozone_id):
     
 
 @geozones_bp.route("/geozones/<string:geozone_id>/detach/<string:device_id>/action", methods=["PUT"])
+@require_team_can_change('geofences')
 def DetachGeozone(geozone_id, device_id):
 
     try:
@@ -558,6 +611,7 @@ def GetGeoZoneData(geozone_id):
     
 
 @geozones_bp.route("/geozones/<string:geozone_id>/delete", methods=["DELETE"])
+@require_team_can_change('geofences')
 def DeleteGeoZoneData(geozone_id):
 
     try:
@@ -573,9 +627,13 @@ def DeleteGeoZoneData(geozone_id):
                     if(cursor.rowcount == 1):
 
                        cursor.execute("DELETE FROM dll_geozones WHERE geozone_uid=%s", (_geozoneID,))
-                       cursor.execute("DELETE FROM dll_geozone_attachments WHERE attached_geozones=%s", (_geozoneID,))
+                       # This used to be DELETE ... WHERE attached_geozones = <uid>:
+                       # that column is a JSON list, so it never matched and the
+                       # deleted geofence stayed attached to its vehicles (and in
+                       # its alert rules) for good.
+                       unlinked = unlink_zone(cursor, _geozoneID)
 
-                       return reply("success", 200, "Geozone Deleted SuccessFully", "")
+                       return reply("success", 200, "Geozone Deleted SuccessFully", unlinked)
 
                     else:
                         return reply("error", 400, "No Geozone Found", "")
@@ -638,6 +696,7 @@ def GetAttachedDevices(geozone_id):
 # ═══════════════════════════════════════════════════════════════════════════════
 
 @geozones_bp.route("/geozones/groups/create", methods=["POST"])
+@require_team_can_change('geofences')
 def CreateGeozoneGroup():
     """Create a new geozone group for the customer."""
     try:
@@ -718,6 +777,7 @@ def ListGeozoneGroups(owner_uid):
 
 
 @geozones_bp.route("/geozones/groups/<string:group_uid>/update", methods=["PUT"])
+@require_team_can_change('geofences')
 def UpdateGeozoneGroup(group_uid):
     """Update a geozone group name or description."""
     try:
@@ -747,6 +807,7 @@ def UpdateGeozoneGroup(group_uid):
 
 
 @geozones_bp.route("/geozones/groups/<string:group_uid>/delete", methods=["DELETE"])
+@require_team_can_change('geofences')
 def DeleteGeozoneGroup(group_uid):
     """Delete a geozone group. Unlinks any geozones assigned to it."""
     try:
@@ -773,6 +834,7 @@ def DeleteGeozoneGroup(group_uid):
 
 
 @geozones_bp.route("/geozones/groups/<string:group_uid>/assign", methods=["POST"])
+@require_team_can_change('geofences')
 def AssignGeozonesToGroup(group_uid):
     """Assign one or more geozones to a group."""
     try:
@@ -805,6 +867,7 @@ def AssignGeozonesToGroup(group_uid):
 
 
 @geozones_bp.route("/geozones/groups/<string:group_uid>/remove", methods=["POST"])
+@require_team_can_change('geofences')
 def RemoveGeozonesFromGroup(group_uid):
     """Remove one or more geozones from a group (sets group_uid to NULL)."""
     try:

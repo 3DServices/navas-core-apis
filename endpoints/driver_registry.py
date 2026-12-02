@@ -40,7 +40,8 @@ import psycopg2.extras
 from flask import Blueprint, g, request, send_file
 
 from . import db_pool, driver_rules as rules
-from .globals import log_audit_event, reply, require_auth, resolve_client_account
+from .globals import (log_audit_event, reply, require_auth, require_team_can_change,
+                      resolve_client_account)
 
 driver_registry_bp = Blueprint('driver_registry', __name__)
 log = logging.getLogger('drivers')
@@ -190,6 +191,7 @@ def list_drivers():
 
 
 @driver_registry_bp.route('/drivers/registry', methods=['POST'])
+@require_team_can_change('drivers')
 @require_auth
 def register_driver():
     clean, errors = rules.validate(_body())
@@ -241,6 +243,7 @@ def get_driver(driver_uid):
 
 
 @driver_registry_bp.route('/drivers/registry/<driver_uid>', methods=['PUT'])
+@require_team_can_change('drivers')
 @require_auth
 def edit_driver(driver_uid):
     clean, errors = rules.validate(_body(), partial=True)
@@ -274,6 +277,7 @@ def edit_driver(driver_uid):
 
 
 @driver_registry_bp.route('/drivers/registry/<driver_uid>/status', methods=['PUT'])
+@require_team_can_change('drivers')
 @require_auth
 def change_status(driver_uid):
     data = _body()
@@ -306,6 +310,7 @@ def change_status(driver_uid):
 
 
 @driver_registry_bp.route('/drivers/registry/<driver_uid>', methods=['DELETE'])
+@require_team_can_change('drivers')
 @require_auth
 def delete_driver(driver_uid):
     """Only a driver with no history (driver_rules.deletion_refusal); anyone
@@ -362,6 +367,7 @@ def _unit_client(imei):
 
 
 @driver_registry_bp.route('/drivers/registry/<driver_uid>/assign', methods=['POST'])
+@require_team_can_change('drivers')
 @require_auth
 def assign(driver_uid):
     imei = str(_body().get('device_imei') or '').strip()
@@ -412,6 +418,7 @@ def assign(driver_uid):
 
 
 @driver_registry_bp.route('/drivers/registry/<driver_uid>/unassign', methods=['POST'])
+@require_team_can_change('drivers')
 @require_auth
 def unassign(driver_uid):
     try:
@@ -488,6 +495,7 @@ def unit_driver(device_imei):
 # ── photo ────────────────────────────────────────────────────────────────────
 
 @driver_registry_bp.route('/drivers/registry/<driver_uid>/photo', methods=['POST'])
+@require_team_can_change('drivers')
 @require_auth
 def upload_photo(driver_uid):
     upload = request.files.get('photo')

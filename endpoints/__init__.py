@@ -9,6 +9,7 @@ from .geozones import geozones_bp
 from .groups import groups_bp
 from .data_handler import data_handler_bp
 from .finance import finance_bp
+from .invoice_requests import invoice_requests_bp
 from .json_reports_data import _jsonReports_data_bp
 from .tokens_billing import _token_billing
 from .veba import _veba
@@ -54,6 +55,7 @@ def Sentinel_Fleet():
     app.register_blueprint(groups_bp)
     app.register_blueprint(data_handler_bp)
     app.register_blueprint(finance_bp)
+    app.register_blueprint(invoice_requests_bp)
     app.register_blueprint(_jsonReports_data_bp)
     app.register_blueprint(_token_billing)
     app.register_blueprint(_veba)

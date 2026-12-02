@@ -59,6 +59,13 @@ APPS = {
         'prefix': 'OLIWA Mobile App Guide',
         'applies_to': 'the OLIWA mobile app (Android and iOS)',
     },
+    # The customer web console (oliwa_v1_release/docs/user-guide). Its own
+    # guide: asked "how do I ...?" from the console, Waswa used to give the
+    # mobile app's steps ("tap the menu ☰") as the console's.
+    'oliwa-web': {
+        'prefix': 'OLIWA Web Console Guide',
+        'applies_to': 'the OLIWA web console (in a browser)',
+    },
 }
 
 MAX_ARTICLES = 200

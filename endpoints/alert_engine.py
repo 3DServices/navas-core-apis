@@ -233,6 +233,112 @@ def load_units(session):
     return units
 
 
+def all_vehicle_rules(cur, rules, units):
+    """{client: [rule]} for the rules that apply to every vehicle of a client.
+
+    The console says of a rule's vehicles "Leave empty to apply to all
+    devices", and rules were saved that way -- but a rule only ever ran
+    for the vehicles it was attached to, so those rules never fired. A rule
+    attached to no vehicle in the register now covers all of its owner's
+    client's vehicles, including ones added later.
+
+    Only the owner's own client: rules are owned by the login that made them,
+    so the client is client_root(owner). A rule whose owner resolves to no
+    client (an unknown login resolves to itself, which is no vehicle's client)
+    covers nothing, and a vehicle with no client is never covered -- "all"
+    never reaches past one client. Driver rules are client-wide already and
+    are left out.
+    """
+    attached = {e for unit in units for e in unit['events']}
+    out = {}
+    for uid, rule in rules.items():
+        if uid in attached or rule['condition'] in conditions.CLIENT_WIDE:
+            continue
+        # Geofence rules choose their vehicles per zone: geofence_rules_for_unit.
+        if rule['condition'] == conditions.GEOFENCE:
+            continue
+        client = client_root(cur, rule['owner_uid']) if rule.get('owner_uid') else ''
+        if client:
+            out.setdefault(client, []).append(rule)
+    return out
+
+
+def load_zone_vehicles(cur):
+    """{geozone_uid: {imei, ...}}: the vehicles attached to each geofence in
+    Geofences & Zones (dll_geozone_attachments, one JSON list per vehicle).
+    Empty when the table can't be read: attachments then add nothing."""
+    try:
+        cur.execute("SAVEPOINT zone_vehicles")
+        cur.execute("SELECT device_imei, attached_geozones FROM dll_geozone_attachments")
+        rows = cur.fetchall()
+        cur.execute("RELEASE SAVEPOINT zone_vehicles")
+    except Exception as error:          # noqa: BLE001
+        cur.execute("ROLLBACK TO SAVEPOINT zone_vehicles")
+        log.warning('geofence attachments not read: %s', error)
+        return {}
+    out = {}
+    for row in rows:
+        imei = row['device_imei'] if isinstance(row, dict) else row[0]
+        raw = row['attached_geozones'] if isinstance(row, dict) else row[1]
+        try:
+            zones = json.loads(raw) if isinstance(raw, str) else (raw or [])
+        except (TypeError, ValueError):
+            zones = []
+        for zone in zones if isinstance(zones, list) else []:
+            out.setdefault(str(zone), set()).add(str(imei))
+    return out
+
+
+def geofence_rules_for_unit(unit, rules, zone_vehicles, rule_clients, tagged_anywhere):
+    """The geofence rules to check for [unit], each limited to the zones it
+    watches this unit at.
+
+    Attaching vehicles to a geofence used to change nothing for alerts. Now,
+    for each zone of a geofence rule, the rule watches:
+      - the vehicles ticked in the rule (all of its zones, as before), and
+      - the vehicles attached to that zone in Geofences & Zones;
+      - and, when the rule ticks no vehicles at all, every vehicle of the
+        rule owner's client at a zone that has no vehicles attached.
+    Attachment and "every vehicle" only ever reach the rule owner's own
+    client (rule_clients); write_alert refuses anything else anyway.
+
+    Returns copies of the rules whose config['zones'] holds only those
+    zones, so sweep_unit evaluates them unchanged.
+    """
+    imei = str(unit['imei'])
+    client = str(unit.get('client') or '').strip()
+    out = []
+    for uid, rule in rules.items():
+        if rule['condition'] != conditions.GEOFENCE:
+            continue
+        zones = rule['config'].get('zones') or []
+        if uid in unit['events']:
+            chosen = list(zones)
+        elif client and rule_clients.get(uid) == client:
+            chosen = [z for z in zones
+                      if imei in zone_vehicles.get(z, ())
+                      or (uid not in tagged_anywhere and not zone_vehicles.get(z))]
+        else:
+            chosen = []
+        if chosen:
+            out.append(dict(rule, config=dict(rule['config'], zones=chosen)))
+    return out
+
+
+def rules_for_unit(unit, rules, everyone):
+    """The rules the sweep checks for [unit]: those attached to it, then its
+    client's all-vehicle rules; once each, in that order."""
+    seen, out = set(), []
+    attached = [rules[e] for e in unit['events'] if e in rules]
+    client = str(unit.get('client') or '').strip()
+    for rule in attached + (everyone.get(client, []) if client else []):
+        if rule['event_uid'] in seen:
+            continue
+        seen.add(rule['event_uid'])
+        out.append(rule)
+    return out
+
+
 def load_paused(cur):
     """IMEIs a pause rule is holding dark on purpose (no offline alerts)."""
     try:
@@ -812,11 +918,23 @@ def run_alert_sweep(live=True):
                 summary['errors'].append(f'unit registry: {error}')
                 return summary
 
+            everyone = all_vehicle_rules(cur, rules, units)
+            zone_vehicles = load_zone_vehicles(cur)
+            tagged_anywhere = {e for unit in units for e in unit['events']}
+            rule_clients = {uid: client_root(cur, r['owner_uid'])
+                            for uid, r in rules.items()
+                            if r['condition'] == conditions.GEOFENCE and r.get('owner_uid')}
+            connection.commit()
+            summary['rules_on_all_vehicles'] = sum(len(r) for r in everyone.values())
+
             now_local = _now_local()
             for unit in units:
-                unit_rules = [rules[e] for e in unit['events'] if e in rules
-                              and rules[e]['condition'] not in conditions.ON_FUEL_ISSUE
-                              and rules[e]['condition'] not in conditions.CLIENT_WIDE]
+                unit_rules = [r for r in rules_for_unit(unit, rules, everyone)
+                              if r['condition'] not in conditions.ON_FUEL_ISSUE
+                              and r['condition'] not in conditions.CLIENT_WIDE
+                              and r['condition'] != conditions.GEOFENCE]
+                unit_rules += geofence_rules_for_unit(unit, rules, zone_vehicles,
+                                                      rule_clients, tagged_anywhere)
                 if not unit_rules:
                     continue
                 summary['units_checked'] += 1
@@ -870,16 +988,29 @@ def fuel_issue_alerts(cur, issue, profile):
     if session is None:
         return 0
     unit = unit_with_rules(session, issue.get('device_imei'))
-    if unit is None or not unit['events']:
+    if unit is None:
         return 0
-    cur.execute("SELECT * FROM dll_device_events WHERE event_local_uid = ANY(%s) "
-                "AND LOWER(event_condition) = ANY(%s)",
-                (unit['events'], list(conditions.ON_FUEL_ISSUE)))
-    written = 0
+    cur.execute("SELECT * FROM dll_device_events WHERE LOWER(event_condition) = ANY(%s)",
+                (list(conditions.ON_FUEL_ISSUE),))
+    fuel_rules = {}
     for row in cur.fetchall():
         rule, _ = parse_rule(row)
-        if rule is None:
-            continue
+        if rule is not None:
+            fuel_rules[rule['event_uid']] = rule
+    if not fuel_rules:
+        return 0
+    # The fuel rules attached to this vehicle, and its client's fuel rules
+    # attached to no vehicle at all (all_vehicle_rules). Only when the client
+    # has such a candidate is the whole register read, to be sure it really is
+    # attached nowhere.
+    client = str(unit.get('client') or '').strip()
+    candidates = {uid: r for uid, r in fuel_rules.items()
+                  if uid not in unit['events'] and client
+                  and client_root(cur, r['owner_uid']) == client}
+    everyone = (all_vehicle_rules(cur, candidates, load_units(session))
+                if candidates else {})
+    written = 0
+    for rule in rules_for_unit(unit, fuel_rules, everyone):
         if rule['condition'] == conditions.FUEL_FLAGGED:
             alerts = conditions.evaluate_fuel_flagged(rule['config'], issue)
         else:

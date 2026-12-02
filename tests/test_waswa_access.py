@@ -486,6 +486,84 @@ def test_the_screen_label_comes_from_the_account_not_the_surface():
     assert 'staff member' not in system
 
 
+def test_the_web_console_is_not_given_app_steps_as_its_own():
+    _, _, seen = _chat(CUSTOMER, {'message': 'How do I create a geofence here?',
+                                  'surface': 'oliwa_console'})
+    system = ' '.join(c for c in seen[0] if c)
+    assert 'OLIWA web console' in system and 'web console guide' in system
+    for surface in ('mobile', 'cms'):
+        _, _, seen = _chat(CUSTOMER, {'message': 'hi', 'surface': surface})
+        assert 'OLIWA web console' not in ' '.join(c for c in seen[0] if c)
+
+
+def _guide_call(app=None):
+    arguments = {'query': 'create a geofence'}
+    if app:
+        arguments['app'] = app
+    return {'content': None, 'tool_calls': [
+        {'id': 'g1', 'type': 'function',
+         'function': {'name': 'app_guide_search', 'arguments': json.dumps(arguments)}}]}
+
+
+def test_the_guide_searched_is_the_one_for_the_app_asked_from():
+    for surface, want in (('oliwa_console', 'oliwa-web'), ('mobile', 'oliwa-mobile'),
+                          ('cms', 'oliwa-mobile'), (None, 'oliwa-mobile')):
+        body = {'message': 'How do I create a geofence?'}
+        if surface:
+            body['surface'] = surface
+        _, store, _ = _chat(CUSTOMER, body, model_turns=[_guide_call(), {'content': 'Steps.'}])
+        assert store.tools == [('app_guide_search', {'query': 'create a geofence',
+                                                     'app': want})], (surface, store.tools)
+
+
+def test_the_guide_search_reads_only_the_named_apps_articles():
+    from endpoints import waswa_knowledge as wk
+
+    class _NoCur:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    class _C:
+        autocommit = False
+
+        def cursor(self):
+            return _NoCur()
+
+        def close(self):
+            pass
+    asked = []
+    patch = Patch()
+    patch(wk, '_connect', lambda: _C())
+    patch(wk, '_article_search', lambda cur, q, app, limit, audience: asked.append(app) or [])
+    try:
+        web = wk.app_guide_search('create a geofence', app='oliwa-web')
+        odd = wk.app_guide_search('create a geofence', app='../cms')
+        default = wk.app_guide_search('create a geofence')
+    finally:
+        patch.restore()
+    assert asked == ['oliwa-web', 'oliwa-mobile', 'oliwa-mobile']
+    assert 'OLIWA web console guide does not cover' in web['reason']
+    assert odd['guide'] == default['guide'] == 'OLIWA mobile app'
+
+
+def test_the_model_cannot_pick_another_apps_guide():
+    _, store, _ = _chat(CUSTOMER, {'message': 'How do I create a geofence?',
+                                   'surface': 'oliwa_console'},
+                        model_turns=[_guide_call('oliwa-mobile'), {'content': 'Steps.'}])
+    assert store.tools[0][1]['app'] == 'oliwa-web'
+
+
+def test_customers_are_told_waswa_cannot_see_their_screen():
+    _, _, seen = _chat(CUSTOMER, {'message': 'Your panel says mint 5,000 tokens',
+                                  'surface': 'oliwa_console'})
+    assert any(c and "cannot see the person's screen" in c for c in seen[0])
+    _, _, seen = _chat(REVIEWER, {'message': 'hi', 'surface': 'cms'})
+    assert not any(c and "cannot see the person's screen" in c for c in seen[0])
+
+
 def test_new_conversation_reaches_the_data_api():
     _, store, _ = _chat(CUSTOMER, {'message': 'hi', 'new_conversation': True})
     assert store.opened == [True]

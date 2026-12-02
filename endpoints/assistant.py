@@ -225,6 +225,13 @@ def _tools_for(all_clients):
     return _TOOL_SPECS
 
 
+def _guide_for(surface):
+    """The app guide app_guide_search reads for a question from [surface]:
+    the web console's for the console, the mobile app's for everything else
+    (the mobile app, and the CMS, whose staff ask how customers do things)."""
+    return 'oliwa-web' if surface == 'oliwa_console' else 'oliwa-mobile'
+
+
 def _named_client(message):
     """The one client id in a staff question, or None (none, or several)."""
     found = {m.group(0) for m in _CLIENT_ID.finditer(message or '')}
@@ -1303,6 +1310,33 @@ def AssistantChat():
                 "does not cover that. Never give steps from another "
                 "application, such as the NAVAS CMS, as if they were steps "
                 "in the app; if only the CMS can do it, say that plainly.")})
+        # Asked "how do I create a geofence here?" from the web console, Waswa
+        # gave the mobile app's steps ("tap the menu ☰ ... tap New at the
+        # bottom right") as the console's. The console now has its own guide
+        # (oliwa-web), and app_guide_search reads it for this surface.
+        if surface == 'oliwa_console':
+            messages.append({"role": "system", "content": (
+                "This person is using the OLIWA web console in a browser, not "
+                "the mobile app. For any question about how to do something "
+                "in the console -- a page, a button, a setting, where to find "
+                "something -- call app_guide_search FIRST: it searches the "
+                "web console guide, and you give the steps it returns, in "
+                "order, with the console's own labels. If it finds nothing, "
+                "say the web console guide does not cover that. Never give "
+                "steps from the mobile app (tap, bottom bar, the ☰ menu) or "
+                "from the NAVAS CMS as if they were the web console's.")})
+        # Customers quote what their screen shows. The web console once showed
+        # a hardcoded "Waswa triage" panel ("Recommend mint 5,000 tokens",
+        # "VEBA Boda leakage signal"), and Waswa explained it as real advice:
+        # possible fuel theft, buy tokens. Waswa sees none of the screen.
+        if not is_internal:
+            messages.append({"role": "system", "content": (
+                "You cannot see the person's screen. When they quote a panel, "
+                "card, recommendation, alert or figure from it, do not explain "
+                "it as fact or as your own advice. Check it against their "
+                "account with your tools and say what their data shows; if "
+                "you cannot confirm it, say you cannot see it and that it may "
+                "be sample or outdated content.")})
 
         # "I have data and training up to October 2023" was a real answer to a
         # real customer. Waswa is a NAVAS assistant, not a chatbot discussing
@@ -1488,6 +1522,10 @@ def AssistantChat():
                     if (named_client and tool_name in waswa_fleet._DISPATCH
                             and not arguments.get('client_uid')):
                         arguments['client_uid'] = named_client
+                    # Which app's guide: the one the question was asked
+                    # from, decided here -- whatever the model passed.
+                    if tool_name == 'app_guide_search':
+                        arguments['app'] = _guide_for(surface)
                     ran = store.tool(tool_name, arguments)
                     owner, result = ran.get('owner'), ran.get('result')
                     if tool_name in ('knowledge_search', 'app_guide_search'):

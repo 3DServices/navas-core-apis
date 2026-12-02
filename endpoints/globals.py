@@ -648,6 +648,54 @@ def require_signed_in(f):
     return decorated_function
 
 
+# A customer team's roles (team.py TEAM_ROLES), by what they may change, as
+# the console grants them (oliwa auth/customerAccess.ts):
+#   viewer         looks only
+#   operator       also geofences, alert rules, drivers, fuel, booking requests
+#   administrator  also marketplace listings, answering booking requests, the team
+# The console hid the buttons, but the routes only checked sign-in (or, for
+# VEBA, a permission every customer login holds whatever its team role), so a
+# viewer or operator could make those changes by calling the API directly.
+# Only these two team roles are limited: a client_admin, a customer's
+# original login and staff are administrators here.
+TEAM_ROLE_LEVEL = {'client_viewer': 0, 'client_operator': 1}
+TEAM_LEVELS = {'operator': 1, 'administrator': 2}
+TEAM_LEVEL_NAMES = {1: 'an operator or administrator', 2: 'an account administrator'}
+TEAM_VIEW_ONLY_ROLES = frozenset({'client_viewer'})
+
+
+def require_team_can_change(what, minimum='operator'):
+    """Refuse a change from a customer team member whose role is below
+    [minimum] ('operator' or 'administrator').
+
+    [what] names the things being changed, for the message ("drivers",
+    "geofences"). Applies to team roles only: staff, and a customer's other
+    logins, are unaffected. It does not decide sign-in: a route keeps whatever
+    sign-in check it had (access_guard / require_auth).
+    """
+    needed = TEAM_LEVELS[minimum]
+
+    def decorator(f):
+        @wraps(f)
+        def decorated_function(*args, **kwargs):
+            user = getattr(g, 'current_user', None)
+            if not user and not getattr(g, 'service_call', False):
+                account_uid = _extract_account_uid()
+                if account_uid:
+                    role, account_type, _, _ = _get_user_permissions(account_uid)
+                    if role is not None:
+                        user = {'account_uid': account_uid, 'role': role,
+                                'account_type': account_type}
+            role = str((user or {}).get('role') or '').strip().lower()
+            if TEAM_ROLE_LEVEL.get(role, 2) < needed:
+                return reply('error', 403,
+                             f'Only {TEAM_LEVEL_NAMES[needed]} can change {what}. '
+                             'Ask your account administrator.', '')
+            return f(*args, **kwargs)
+        return decorated_function
+    return decorator
+
+
 def require_service_or_staff(f):
     """
     For machine-to-machine routes (access_guard.INTERNAL_RULES): an internal

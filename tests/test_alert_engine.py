@@ -168,7 +168,8 @@ class SweepUnit(unittest.TestCase):
 
 
 class FakeCursor(object):
-    """Answers the one rule query fuel_issue_alerts makes."""
+    """Answers the rule query fuel_issue_alerts makes. client_root's lookup
+    finds no login, so an owner resolves to itself ('o' -> client 'o')."""
 
     def __init__(self, rows):
         self.rows, self.sql = rows, []
@@ -178,6 +179,141 @@ class FakeCursor(object):
 
     def fetchall(self):
         return self.rows
+
+    def fetchone(self):
+        return None
+
+
+class RootCursor(object):
+    """client_root(cur, login) -> ROOTS[login]; unknown logins resolve to
+    themselves."""
+
+    ROOTS = {'login-a': 'client-a', 'login-b': 'client-b'}
+
+    def execute(self, sql, params=None):
+        self.uid = params[0]
+
+    def fetchone(self):
+        root = self.ROOTS.get(self.uid)
+        return (root,) if root else None
+
+
+class AllVehicleRules(unittest.TestCase):
+    """A rule attached to no vehicle covers every vehicle of its owner's
+    client ("Leave empty to apply to all devices"), and nothing beyond it."""
+
+    def rules(self):
+        return {
+            'empty-a': dict(rule('empty-a', 'speed_threshold', {}), owner_uid='login-a'),
+            'tagged-a': dict(rule('tagged-a', 'speed_threshold', {}), owner_uid='login-a'),
+            'empty-b': dict(rule('empty-b', 'offline', {}), owner_uid='login-b'),
+            'orphan': dict(rule('orphan', 'speed_threshold', {}), owner_uid='gone-login'),
+            'permit': dict(rule('permit', 'driver_permit_expiry', {}), owner_uid='login-a'),
+        }
+
+    def units(self):
+        return [dict(UNIT, imei='1', client='client-a', events=['tagged-a']),
+                dict(UNIT, imei='2', client='client-a', events=[]),
+                dict(UNIT, imei='3', client='client-b', events=[]),
+                dict(UNIT, imei='4', client='', events=[])]
+
+    def test_empty_rules_cover_their_own_clients_vehicles_only(self):
+        rules, units = self.rules(), self.units()
+        everyone = engine.all_vehicle_rules(RootCursor(), rules, units)
+        self.assertEqual({c: [r['event_uid'] for r in rs] for c, rs in everyone.items()},
+                         {'client-a': ['empty-a'], 'client-b': ['empty-b'],
+                          'gone-login': ['orphan']})
+        got = {u['imei']: [r['event_uid'] for r in engine.rules_for_unit(u, rules, everyone)]
+               for u in units}
+        self.assertEqual(got, {'1': ['tagged-a', 'empty-a'], '2': ['empty-a'],
+                               '3': ['empty-b'], '4': []})
+
+    def test_a_rule_attached_anywhere_is_not_an_all_vehicle_rule(self):
+        rules = self.rules()
+        units = self.units() + [dict(UNIT, imei='5', client='client-b', events=['empty-a'])]
+        everyone = engine.all_vehicle_rules(RootCursor(), rules, units)
+        self.assertNotIn('empty-a', [r['event_uid'] for r in everyone.get('client-a', [])])
+
+    def test_driver_rules_are_never_spread_over_vehicles(self):
+        everyone = engine.all_vehicle_rules(RootCursor(), self.rules(), self.units())
+        self.assertNotIn('permit', [r['event_uid'] for rs in everyone.values() for r in rs])
+
+    def test_a_rule_attached_and_for_everyone_is_checked_once(self):
+        rules = self.rules()
+        unit = dict(UNIT, client='client-a', events=['empty-a'])
+        everyone = {'client-a': [rules['empty-a']]}
+        self.assertEqual([r['event_uid'] for r in engine.rules_for_unit(unit, rules, everyone)],
+                         ['empty-a'])
+
+
+class GeofenceVehicles(unittest.TestCase):
+    """A geofence rule watches, per zone, the vehicles ticked in it plus the
+    vehicles attached to that zone; with none ticked, a zone with nothing
+    attached watches every vehicle of the rule owner's client."""
+
+    @staticmethod
+    def geo(uid, zones):
+        return dict(rule(uid, 'geofence_breach', {'zones': zones, 'breach_type': 'both'}),
+                    owner_uid='login-a')
+
+    def watched(self, unit, rules, zone_vehicles, tagged=()):
+        clients = {uid: 'client-a' for uid in rules}
+        got = engine.geofence_rules_for_unit(unit, rules, zone_vehicles, clients, set(tagged))
+        return {r['event_uid']: r['config']['zones'] for r in got}
+
+    def test_a_vehicle_attached_to_a_zone_is_watched_there_only(self):
+        rules = {'g': self.geo('g', ['depot', 'site'])}
+        unit = dict(UNIT, imei='1', client='client-a', events=[])
+        self.assertEqual(self.watched(unit, rules, {'depot': {'1'}, 'site': {'2'}}),
+                         {'g': ['depot']})
+
+    def test_a_ticked_vehicle_is_watched_at_every_zone_of_the_rule(self):
+        rules = {'g': self.geo('g', ['depot', 'site'])}
+        unit = dict(UNIT, imei='1', client='client-a', events=['g'])
+        self.assertEqual(self.watched(unit, rules, {'site': {'2'}}, tagged=['g']),
+                         {'g': ['depot', 'site']})
+
+    def test_ticked_rule_also_watches_attached_vehicles(self):
+        rules = {'g': self.geo('g', ['depot'])}
+        attached_only = dict(UNIT, imei='2', client='client-a', events=[])
+        self.assertEqual(self.watched(attached_only, rules, {'depot': {'2'}}, tagged=['g']),
+                         {'g': ['depot']})
+
+    def test_with_none_ticked_a_zone_without_attachments_watches_everyone(self):
+        rules = {'g': self.geo('g', ['depot', 'site'])}
+        unit = dict(UNIT, imei='9', client='client-a', events=[])
+        # depot has its own vehicles (not 9); site has none -> 9 is watched at site.
+        self.assertEqual(self.watched(unit, rules, {'depot': {'1'}}), {'g': ['site']})
+
+    def test_a_ticked_rule_does_not_fall_back_to_everyone(self):
+        rules = {'g': self.geo('g', ['site'])}
+        unit = dict(UNIT, imei='9', client='client-a', events=[])
+        self.assertEqual(self.watched(unit, rules, {}, tagged=['g']), {})
+
+    def test_attachment_and_everyone_never_reach_another_client(self):
+        rules = {'g': self.geo('g', ['depot', 'site'])}
+        other = dict(UNIT, imei='1', client='client-b', events=[])
+        self.assertEqual(self.watched(other, rules, {'depot': {'1'}}), {})
+        no_client = dict(UNIT, imei='1', client='', events=[])
+        self.assertEqual(self.watched(no_client, rules, {'depot': {'1'}}), {})
+
+    def test_geofence_rules_are_not_all_vehicle_rules(self):
+        rules = {'g': self.geo('g', ['site'])}
+        self.assertEqual(engine.all_vehicle_rules(RootCursor(), rules, []), {})
+
+    def test_the_sweep_alerts_only_for_the_zones_chosen(self):
+        rules = {'g': self.geo('g', ['depot', 'site'])}
+        unit = dict(UNIT, imei='1', client='client-a', events=[])
+        [only] = engine.geofence_rules_for_unit(unit, rules, {'depot': {'1'}, 'site': {'2'}},
+                                                {'g': 'client-a'}, set())
+        fix_ = {'at': NOW}
+        crossings = [('depot', 'enter', fix_), ('site', 'enter', fix_)]
+        names = {'depot': 'Depot', 'site': 'Site'}
+        from endpoints import alert_conditions as ac
+        self.assertEqual([a['trigger_value'] for a in ac.geofence_alerts(only['config'], crossings, names)],
+                         ['enter:Depot'])
+        # The original rule is not changed by the per-vehicle copy.
+        self.assertEqual(rules['g']['config']['zones'], ['depot', 'site'])
 
 
 class FuelIssueAlerts(unittest.TestCase):
@@ -191,7 +327,14 @@ class FuelIssueAlerts(unittest.TestCase):
     def setUp(self):
         import endpoints.devices as devices
         self.devices = devices
-        self.saved = {n: getattr(engine, n) for n in ('unit_with_rules', 'write_alert')}
+        self.saved = {n: getattr(engine, n)
+                      for n in ('unit_with_rules', 'write_alert', 'load_units')}
+        self.register_reads = 0
+
+        def no_register():
+            self.register_reads += 1
+            return []
+        engine.load_units = lambda session: no_register()
         self.saved_session = devices.get_cassandra_session
         self.written = []
 
@@ -220,16 +363,35 @@ class FuelIssueAlerts(unittest.TestCase):
         self.assertEqual(sent, 2)
         self.assertEqual([w[0] for w in self.written],
                          ['fuel_issue_flagged', 'high_fuel_consumption'])
-        # Only the vehicle's own rules, and only fuel ones, are asked for.
+        # Only fuel rules are asked for.
         _, params = cur.sql[0]
-        self.assertEqual(params[0], ['f1', 'f2'])
-        self.assertEqual(set(params[1]), {'fuel_issue_flagged', 'high_fuel_consumption'})
+        self.assertEqual(set(params[0]), {'fuel_issue_flagged', 'high_fuel_consumption'})
 
-    def test_vehicle_without_rules_asks_nothing(self):
+    def test_no_fuel_rules_at_all_reads_nothing_more(self):
         engine.unit_with_rules = lambda s, imei: dict(UNIT, events=[])
         cur = FakeCursor([])
         self.assertEqual(engine.fuel_issue_alerts(cur, self.ISSUE, None), 0)
-        self.assertEqual(cur.sql, [])
+        self.assertEqual(len(cur.sql), 1)
+        self.assertEqual(self.register_reads, 0)
+
+    def test_a_clients_fuel_rule_on_no_vehicle_covers_this_vehicle(self):
+        # Owner 'o' resolves to client 'o' (FakeCursor finds no login).
+        engine.unit_with_rules = lambda s, imei: dict(UNIT, client='o', events=[])
+        cur = FakeCursor([self.row('f1', 'fuel_issue_flagged', 'all')])
+        self.assertEqual(engine.fuel_issue_alerts(cur, self.ISSUE, None), 1)
+        self.assertEqual(self.register_reads, 1)
+
+    def test_a_fuel_rule_attached_to_another_vehicle_does_not_cover_this_one(self):
+        engine.unit_with_rules = lambda s, imei: dict(UNIT, client='o', events=[])
+        engine.load_units = lambda session: [dict(UNIT, imei='9', client='o', events=['f1'])]
+        cur = FakeCursor([self.row('f1', 'fuel_issue_flagged', 'all')])
+        self.assertEqual(engine.fuel_issue_alerts(cur, self.ISSUE, None), 0)
+
+    def test_another_clients_fuel_rule_never_covers_this_vehicle(self):
+        engine.unit_with_rules = lambda s, imei: dict(UNIT, client='someone-else', events=[])
+        cur = FakeCursor([self.row('f1', 'fuel_issue_flagged', 'all')])
+        self.assertEqual(engine.fuel_issue_alerts(cur, self.ISSUE, None), 0)
+        self.assertEqual(self.register_reads, 0)
 
     def test_a_rule_saved_with_an_unreadable_value_is_skipped(self):
         engine.unit_with_rules = lambda s, imei: dict(UNIT, events=['f1'])

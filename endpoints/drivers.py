@@ -35,7 +35,7 @@ from flask import Blueprint, request
 
 from . import driver_scoring as scoring
 from .driver_registry import KAMPALA, _audit, _body, _client, _cursor
-from .globals import reply, require_auth
+from .globals import reply, require_auth, require_team_can_change
 
 driversbp = Blueprint('driversbp', __name__)
 log = logging.getLogger('drivers')
@@ -208,6 +208,7 @@ def ListScores():
 
 
 @driversbp.route('/drivers/score/create', methods=['POST'])
+@require_team_can_change('driver scoring rules')
 @require_auth
 def CreateScore():
     clean, errors = scoring.validate_rule(_body())
@@ -243,6 +244,7 @@ def CreateScore():
 
 
 @driversbp.route('/drivers/score/update', methods=['PUT'])
+@require_team_can_change('driver scoring rules')
 @require_auth
 def UpdateScore():
     data = _body()
@@ -284,6 +286,7 @@ def UpdateScore():
 
 
 @driversbp.route('/drivers/score/delete', methods=['DELETE'])
+@require_team_can_change('driver scoring rules')
 @require_auth
 def DeleteScore():
     data = _body()

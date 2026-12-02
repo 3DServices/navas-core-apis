@@ -43,6 +43,7 @@ from flask import Blueprint, g, request, send_file
 
 from . import db_pool, driver_rules, fuel_rules as rules, location_store
 from .globals import log_audit_event, reply, require_auth, resolve_client_account
+from .globals import require_team_can_change
 
 fuel_registry_bp = Blueprint('fuel_registry', __name__)
 log = logging.getLogger('fuel')
@@ -231,6 +232,7 @@ def get_profile(device_imei):
 
 
 @fuel_registry_bp.route('/fuel/profiles/<device_imei>', methods=['PUT'])
+@require_team_can_change('fuel profiles')
 @require_auth
 def set_profile(device_imei):
     clean, errors = rules.validate_profile(_body())
@@ -411,6 +413,7 @@ def _send_alerts(cur, issue, profile):
 
 
 @fuel_registry_bp.route('/fuel/issues', methods=['POST'])
+@require_team_can_change('fuel records')
 @require_auth
 def record_issue():
     data = _body()
@@ -497,6 +500,7 @@ def get_issue(issue_uid):
 
 
 @fuel_registry_bp.route('/fuel/issues/<issue_uid>/review', methods=['POST'])
+@require_team_can_change('fuel records')
 @require_auth
 def review_issue(issue_uid):
     data = _body()
@@ -532,6 +536,7 @@ def review_issue(issue_uid):
 
 
 @fuel_registry_bp.route('/fuel/issues/<issue_uid>/void', methods=['POST'])
+@require_team_can_change('fuel records')
 @require_auth
 def void_issue(issue_uid):
     reason = str(_body().get('reason') or '').strip()[:rules.NOTES_MAX]
@@ -567,6 +572,7 @@ def void_issue(issue_uid):
 # ── receipt photo ────────────────────────────────────────────────────────────
 
 @fuel_registry_bp.route('/fuel/issues/<issue_uid>/receipt', methods=['POST'])
+@require_team_can_change('fuel records')
 @require_auth
 def upload_receipt(issue_uid):
     upload = request.files.get('photo')

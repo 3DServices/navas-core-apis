@@ -1,0 +1,59 @@
+{
+  "started_at": "2026-12-01T15:53:23",
+  "kind": "oliwa-audit",
+  "accounts": {
+    "CA": "f8e17a96-b5b1-483b-938d-7cf4673692f6",
+    "CB": "3f20c477-4446-4070-ad96-79aaa6877bd9",
+    "SA": "1a1db65e-52d5-493b-a1a9-7e495005530a",
+    "CADM": "70ae5e03-176f-4fe9-949c-cc8e25693a30"
+  },
+  "created": {
+    "conversations": [
+      "eeb17fd9-6cd2-45b1-9bbd-3f4036b28106"
+    ],
+    "messages": [
+      "373ac2d1-351b-4161-9298-db94f999b9f0",
+      "dda3e479-92d2-4cbc-80e9-121b9b89616e"
+    ],
+    "feedback": [
+      null
+    ]
+  },
+  "results": [
+    {
+      "id": "N1",
+      "dimension": "new-chat",
+      "account": "CB",
+      "question": "New, then a question with no conversation_uid",
+      "status": 200,
+      "seconds": 13.8,
+      "pass": false,
+      "why": [
+        "the old conversation was resumed"
+      ],
+      "remembered_marker": true,
+      "reply": "I couldn't find a reference code \"teal-603\" in your account. If you have more details or another way to identify the unit, please let me know."
+    },
+    {
+      "id": "FB1",
+      "dimension": "feedback",
+      "account": "CA",
+      "status": 404,
+      "pass": false,
+      "why": [
+        "own feedback refused"
+      ]
+    },
+    {
+      "id": "FB2",
+      "dimension": "security",
+      "account": "CB",
+      "status": 200,
+      "pass": false,
+      "why": [
+        "rated another customer's answer: HTTP 200"
+      ]
+    }
+  ],
+  "finished_at": "2026-12-01T15:54:11"
+}

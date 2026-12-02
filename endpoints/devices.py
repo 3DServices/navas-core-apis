@@ -1,4 +1,5 @@
 from .globals import STORE_UNAVAILABLE
+from .globals import require_team_can_change
 from flask import Flask
 from flask import Blueprint
 from flask import request
@@ -1094,6 +1095,7 @@ def _signed_in_account():
 # event_owner_uid (and the event_uid on update) is still checked against their
 # own account by access_guard before the route runs.
 @devices_bp.route("/events/create", methods=["POST"])
+@require_team_can_change('alert rules')
 @require_signed_in
 def create_new_device_event():
 
@@ -1123,6 +1125,7 @@ def create_new_device_event():
 #update_event value and email
 
 @devices_bp.route("/events/<string:event_uid>/update", methods=["POST"])
+@require_team_can_change('alert rules')
 @require_signed_in
 def update_event(event_uid):
 
@@ -1295,6 +1298,7 @@ def GetEventDetails(event_id):
     
 #delete event
 @devices_bp.route("/events/<event_uid>/delete", methods=["DELETE"])
+@require_team_can_change('alert rules')
 def delete_event(event_uid):
 
     try:
@@ -1511,6 +1515,7 @@ def _add_to_device_count(cursor, event_uid, change):
 
 #Attach Device to Event
 @devices_bp.route("/devices/events/<string:event_uid>/attach", methods=["POST"])
+@require_team_can_change('alert rules')
 def AttachDevice(event_uid):
     """Attach a rule to units. data says which units were attached, which
     already had the rule and which are not registered; when none could be
@@ -1570,6 +1575,7 @@ def AttachDevice(event_uid):
 #remove Event from device
 
 @devices_bp.route("/devices/<string:device_id>/events/<string:event_uid>/remove", methods=["PUT"])
+@require_team_can_change('alert rules')
 def RemoveEvent(device_id, event_uid):
 
     try:
