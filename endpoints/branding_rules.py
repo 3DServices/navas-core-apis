@@ -20,12 +20,14 @@ Who may change it
   staff reset it separately if they want the defaults back.
 
 What is checked
-  Colours are #RRGGBB. The brand colour carries white text (headers, buttons),
-  so it must be dark enough for white to read on it: at least 4:1, about as
-  readable as OLIWA's own teal (#128C7E is 4.1:1; WCAG AA for body text is
-  4.5:1, so the rule is no stricter than the product itself). The
-  accent colour (call-to-action buttons) must be readable with either white or
-  dark text; the readable one is sent with it. The assistant's name is 2 to 24
+  Colours come only as one of the PRESETS below: a brand colour and an accent
+  colour sent together, with exactly a preset's codes. Nobody, client or
+  staff, can set other colours. Sending both empty goes back to the default.
+  Every preset meets the readability rules (tests/test_branding_rules.py): the
+  brand colour carries white text (headers, buttons), so white must read on it
+  at least 4:1, about as readable as OLIWA's own teal (#128C7E is 4.1:1); the
+  accent colour (call-to-action buttons) must read 4.5:1 with white or dark
+  text, and the readable one is sent with it. The assistant's name is 2 to 35
   characters: letters, digits, spaces, hyphens and apostrophes, starting with
   a letter.
 """
@@ -41,7 +43,7 @@ INK = '#111B21'
 MIN_CONTRAST = 4.5          # accent, with its best text colour
 MIN_BRAND_CONTRAST = 4.0    # brand, with white text
 
-NAME_MIN, NAME_MAX = 2, 24
+NAME_MIN, NAME_MAX = 2, 35
 _NAME = re.compile(r"^[A-Za-z][A-Za-z0-9 '\-]*$")
 _HEX = re.compile(r'^#?([0-9A-Fa-f]{6}|[0-9A-Fa-f]{3})$')
 
@@ -57,15 +59,20 @@ CONTROL_DEFAULTS = {
     'allowed_admins': [],
 }
 
-# Ready-made palettes the console offers. Each passes the checks below.
+# The only colour schemes a client can have: (brand, accent). Fixed codes,
+# shown unnamed; the console and CMS offer these and nothing else. In each
+# scheme the accent is a shade of the brand colour (same hue, lighter or
+# darker), so a scheme reads as one colour.
 PRESETS = (
-    ('OLIWA teal', DEFAULT_BRAND, DEFAULT_ACCENT),
-    ('Ocean blue', '#1D4ED8', '#38BDF8'),
-    ('Royal purple', '#6D28D9', '#F59E0B'),
-    ('Crimson', '#B91C1C', '#FBBF24'),
-    ('Forest', '#166534', '#84CC16'),
-    ('Charcoal', '#1F2937', '#F97316'),
+    (DEFAULT_BRAND, DEFAULT_ACCENT),    # OLIWA's own
+    ('#EB2429', '#921A1D'),             # 3D Services red (www.3dservices.co.ug theme)
+    ('#B34A00', '#FF6A00'),             # orange: the bright one cannot carry white
+                                        # text, so the brand is its darker shade
+    ('#000000', '#5C5C5C'),
+    ('#075E54', '#2BB3A3'),
+    ('#1877F2', '#5DA0F6'),
 )
+PRESET_PAIRS = frozenset(PRESETS)
 
 
 # ── colours ──────────────────────────────────────────────────────────────────
@@ -145,30 +152,21 @@ def validate_look(data, allow_colors=True, allow_assistant_name=True):
     data = data or {}
     clean, errors = {}, {}
 
-    for key, label in (('brand_color', 'brand colour'), ('accent_color', 'accent colour')):
-        if key not in data:
-            continue
-        if not allow_colors:
+    sent = [k for k in ('brand_color', 'accent_color') if k in data]
+    if sent and not allow_colors:
+        for key in sent:
             errors[key] = 'Your account may not change its colours.'
-            continue
-        raw = data.get(key)
-        if raw is None or str(raw).strip() == '':
-            clean[key] = None
-            continue
-        colour = normalise_hex(raw)
-        if colour is None:
-            errors[key] = f'Enter the {label} as #RRGGBB, e.g. #1D4ED8.'
-            continue
-        clean[key] = colour
-
-    brand = clean.get('brand_color')
-    if brand and contrast(brand, WHITE) < MIN_BRAND_CONTRAST:
-        errors['brand_color'] = ('White text is hard to read on this colour. '
-                                 'Choose a darker brand colour.')
-    accent = clean.get('accent_color')
-    if accent and max(contrast(accent, WHITE), contrast(accent, INK)) < MIN_CONTRAST:
-        errors['accent_color'] = ('Neither white nor dark text reads well on '
-                                  'this colour. Choose a lighter or darker one.')
+    elif sent:
+        raw = [data.get(k) for k in ('brand_color', 'accent_color')]
+        blank = [v is None or str(v).strip() == '' for v in raw]
+        if len(sent) == 2 and all(blank):
+            clean['brand_color'] = clean['accent_color'] = None    # the default
+        else:
+            pair = (normalise_hex(raw[0]), normalise_hex(raw[1]))
+            if len(sent) < 2 or pair not in PRESET_PAIRS:
+                errors['brand_color'] = 'Choose one of the colour schemes.'
+            else:
+                clean['brand_color'], clean['accent_color'] = pair
 
     if 'assistant_name' in data:
         if not allow_assistant_name:
@@ -284,8 +282,7 @@ def defaults():
         'brand_color': DEFAULT_BRAND,
         'accent_color': DEFAULT_ACCENT,
         'assistant_name': DEFAULT_ASSISTANT,
-        'presets': [{'name': n, 'brand_color': b, 'accent_color': a}
-                    for n, b, a in PRESETS],
+        'presets': [{'brand_color': b, 'accent_color': a} for b, a in PRESETS],
     }
 
 

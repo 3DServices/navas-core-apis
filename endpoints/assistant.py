@@ -942,7 +942,8 @@ def _unknown_report(context):
     ]
 
 
-_NAME_OK = re.compile(r"^[A-Za-z][A-Za-z0-9 '\-]{1,23}$")
+# Up to 35 characters, as branding_rules.NAME_MAX allows.
+_NAME_OK = re.compile(r"^[A-Za-z][A-Za-z0-9 '\-]{1,34}$")
 
 
 def _assistant_name(context):

@@ -34,9 +34,20 @@ eq('dark ink on a light accent', br.ink_on('#25D366'), br.INK)
 eq('white on a dark accent', br.ink_on('#1D4ED8'), br.WHITE)
 check('the default brand passes its own rule',
       br.contrast(br.DEFAULT_BRAND, br.WHITE) >= br.MIN_BRAND_CONTRAST)
-for name, brand, accent in br.PRESETS:
+eq('the six schemes', br.PRESETS, (
+    ('#128C7E', '#25D366'), ('#EB2429', '#921A1D'), ('#B34A00', '#FF6A00'),
+    ('#000000', '#5C5C5C'), ('#075E54', '#2BB3A3'), ('#1877F2', '#5DA0F6')))
+eq('the default is a scheme', (br.DEFAULT_BRAND, br.DEFAULT_ACCENT) in br.PRESET_PAIRS, True)
+eq('schemes are sent unnamed', br.defaults()['presets'][1],
+   {'brand_color': '#EB2429', 'accent_color': '#921A1D'})
+for brand, accent in br.PRESETS:
+    name = f'{brand}/{accent}'
     _, errors = br.validate_look({'brand_color': brand, 'accent_color': accent})
     eq(f'preset {name} is valid', errors, {})
+    check(f'preset {name}: white reads on the brand colour',
+          br.contrast(brand, br.WHITE) >= br.MIN_BRAND_CONTRAST, brand)
+    check(f'preset {name}: text reads on the accent',
+          max(br.contrast(accent, br.WHITE), br.contrast(accent, br.INK)) >= br.MIN_CONTRAST, accent)
 
 shades = br.shades('#1D4ED8', '#38BDF8')
 check('dark shade is darker', br.luminance(shades['brand_dark']) < br.luminance('#1D4ED8'))
@@ -44,29 +55,38 @@ check('soft shade is near white', br.luminance(shades['brand_soft']) > 0.8)
 eq('text on the accent', shades['on_accent'], br.INK)
 
 # ── validating a look ─────────────────────────────────────────────────────
-clean, errors = br.validate_look({'brand_color': '1d4ed8', 'assistant_name': '  Kato   Bot '})
+clean, errors = br.validate_look({'brand_color': '1877f2', 'accent_color': '#5da0f6',
+                                  'assistant_name': '  Kato   Bot '})
 eq('valid look', errors, {})
-eq('colour cleaned', clean['brand_color'], '#1D4ED8')
+eq('scheme cleaned', (clean['brand_color'], clean['accent_color']), ('#1877F2', '#5DA0F6'))
 eq('name spaces collapsed', clean['assistant_name'], 'Kato Bot')
-eq('only fields sent change', 'accent_color' in clean, False)
+clean, errors = br.validate_look({'assistant_name': 'Kato'})
+eq('only fields sent change', ('brand_color' in clean, 'accent_color' in clean), (False, False))
 
-clean, errors = br.validate_look({'brand_color': '', 'assistant_name': ''})
+clean, errors = br.validate_look({'brand_color': '', 'accent_color': '', 'assistant_name': ''})
 eq('empty goes back to the default', (clean, errors),
-   ({'brand_color': None, 'assistant_name': None}, {}))
+   ({'brand_color': None, 'accent_color': None, 'assistant_name': None}, {}))
 
 for name, data, field in [
-        ('pale brand: white unreadable', {'brand_color': '#FFF59D'}, 'brand_color'),
-        ('not a colour', {'accent_color': 'teal'}, 'accent_color'),
-        ('mid-grey accent: nothing reads', {'accent_color': '#777777'}, 'accent_color'),
+        ('a colour that is not a scheme', {'brand_color': '#1D4ED8', 'accent_color': '#38BDF8'}, 'brand_color'),
+        ('the old purple scheme', {'brand_color': '#6D28D9', 'accent_color': '#F59E0B'}, 'brand_color'),
+        ('two schemes mixed', {'brand_color': '#000000', 'accent_color': '#FF6A00'}, 'brand_color'),
+        ('the old blue with green', {'brand_color': '#1877F2', 'accent_color': '#42B72A'}, 'brand_color'),
+        ('one colour on its own', {'brand_color': '#1877F2'}, 'brand_color'),
+        ('one colour emptied on its own', {'accent_color': ''}, 'brand_color'),
+        ('not a colour', {'brand_color': 'teal', 'accent_color': '#25D366'}, 'brand_color'),
         ('name too short', {'assistant_name': 'K'}, 'assistant_name'),
-        ('name too long', {'assistant_name': 'K' * 25}, 'assistant_name'),
+        ('name too long', {'assistant_name': 'K' * 36}, 'assistant_name'),
         ('name starts with a digit', {'assistant_name': '9Bot'}, 'assistant_name'),
         ('name with symbols', {'assistant_name': 'Kato<script>'}, 'assistant_name')]:
     _, errors = br.validate_look(data)
     check('refused: ' + name, field in errors, repr(errors))
 
-_, errors = br.validate_look({'brand_color': '#1D4ED8'}, allow_colors=False)
+_, errors = br.validate_look({'brand_color': '#1877F2', 'accent_color': '#5DA0F6'}, allow_colors=False)
 check('colours not allowed', 'brand_color' in errors, repr(errors))
+clean, errors = br.validate_look({'assistant_name': 'Kato the Fleet Assistant of Kampala'})
+eq('a 35-character name is accepted', (len(clean.get('assistant_name') or ''), errors), (35, {}))
+
 _, errors = br.validate_look({'assistant_name': 'Kato'}, allow_assistant_name=False)
 check('rename not allowed', 'assistant_name' in errors, repr(errors))
 

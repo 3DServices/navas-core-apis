@@ -14,6 +14,8 @@ import logging
 from decimal import Decimal
 from .globals import (reply, require_permission, require_permission_or_self,
                       require_auth, log_audit_event)
+from . import customer_roles
+from .customer_roles import RoleRefused
 import uuid
 from . import profile_rules
 import requests
@@ -82,6 +84,25 @@ def _resolve_role_name(cursor, role_identifier):
     return None
 
 
+def _role_for_login(cursor, role_identifier, account_type, not_found_status):
+    """The role name to store for a login of [account_type], or RoleRefused.
+
+    A customer's team roles (customer_roles.py) are not in dll_roles and are
+    taken as given; any other role is looked up there by name or UID. Then
+    the role must suit the login: customer roles for customer logins only,
+    and nothing else for them.
+    """
+    ident = str(role_identifier or '').strip()
+    if customer_roles.is_customer_role(ident):
+        name = ident.lower()
+    else:
+        name = _resolve_role_name(cursor, ident)
+        if name is None:
+            raise RoleRefused(f"Role not found: {ident!r}", not_found_status)
+    customer_roles.check_role_for_login(account_type, name)
+    return name
+
+
 @users_bp.route("/users/create", methods=["POST"])
 @require_permission('users.create')
 def create_user():
@@ -110,7 +131,14 @@ def create_user():
                     # either a role name OR a role UID — we always store the
                     # NAME in account_clearance because that's what the
                     # downstream permission lookup queries by.
-                    AccountRole = _resolve_role_name(cursor, AccountRoleRaw)
+                    # A customer login only gets a customer role, and only in
+                    # a client that exists (customer_roles.py).
+                    try:
+                        AccountRole = _role_for_login(cursor, AccountRoleRaw, AccountType, 400)
+                        if customer_roles.is_customer_login(AccountType):
+                            customer_roles.client_name(cursor, RootAccount)
+                    except RoleRefused as refused:
+                        return reply('error', refused.status, str(refused), '')
                     if AccountRole is None:
                         return reply(
                             'error', 400,
@@ -182,7 +210,14 @@ def create_sp_user():
             with dbconnect:
                 with dbconnect.cursor() as cursor:
                     # Resolve assigned_role to its canonical name (same fix as create_user).
-                    AccountRole = _resolve_role_name(cursor, AccountRoleRaw)
+                    # A customer login only gets a customer role, and only in
+                    # a client that exists (customer_roles.py).
+                    try:
+                        AccountRole = _role_for_login(cursor, AccountRoleRaw, AccountType, 400)
+                        if customer_roles.is_customer_login(AccountType):
+                            customer_roles.client_name(cursor, RootAccount)
+                    except RoleRefused as refused:
+                        return reply('error', refused.status, str(refused), '')
                     if AccountRole is None:
                         return reply(
                             'error', 400,
@@ -718,16 +753,30 @@ def assign_user_role(user_uid):
             with dbconnect.cursor() as cursor:
                 # Verify user exists
                 cursor.execute(
-                    "SELECT account_uid FROM dll_access_relay WHERE account_uid = %s",
+                    "SELECT account_type, account_root, account_clearance, access_status, "
+                    "display_name, log_username "
+                    "FROM dll_access_relay WHERE account_uid = %s",
                     (str(user_uid),)
                 )
-                if cursor.rowcount == 0:
+                target = cursor.fetchone()
+                if target is None:
                     return reply('error', 404, 'User not found', '')
+                account_type, account_root, previous_role, status, display_name, username = target
+                client = None
 
-                # Resolve role: accept either name or UID, store the canonical name.
-                resolved_role_name = _resolve_role_name(cursor, role_name)
-                if resolved_role_name is None:
-                    return reply('error', 404, 'Role not found', '')
+                # Resolve role: accept either name or UID, store the canonical
+                # name. A customer login only gets a customer role, in a client
+                # that exists, and never loses the company's last active
+                # administrator (customer_roles.py).
+                try:
+                    resolved_role_name = _role_for_login(cursor, role_name, account_type, 404)
+                    if customer_roles.is_customer_login(account_type):
+                        client = customer_roles.client_name(cursor, account_root)
+                        customer_roles.ensure_an_admin_remains(
+                            cursor, account_root, user_uid, previous_role, status,
+                            new_role=resolved_role_name)
+                except RoleRefused as refused:
+                    return reply('error', refused.status, str(refused), '')
 
                 # Update user's role
                 cursor.execute(
@@ -736,15 +785,28 @@ def assign_user_role(user_uid):
                 )
                 role_name = resolved_role_name  # use canonical name in audit log below
 
+                meta = {"target_uid": user_uid, "role_name": role_name,
+                        "previous_role": previous_role, "updated_by": updated_by}
+                obj = f"Role '{role_name}' assigned to user {user_uid}"
+                tenant = g.current_user.get('account_root')
+                if client is not None:
+                    # Logged in the customer's account, so it also shows in
+                    # their own Team audit (team.py /team/audit).
+                    meta.update({"client_uid": account_root, "client_name": client})
+                    obj = (f"3D Services staff changed {display_name or username} "
+                           f"({username}): role from "
+                           f"{customer_roles.role_label(previous_role)} to "
+                           f"{customer_roles.role_label(role_name)}")
+                    tenant = account_root
                 log_audit_event(
                     actor=g.current_user['account_uid'],
                     action='ASSIGN_ROLE',
-                    obj=f"Role '{role_name}' assigned to user {user_uid}",
+                    obj=obj,
                     domain='RBAC',
                     severity='Alarm',
-                    tenant_id=g.current_user.get('account_root'),
+                    tenant_id=tenant,
                     ip_address=request.remote_addr,
-                    meta={"target_uid": user_uid, "role_name": role_name, "updated_by": updated_by}
+                    meta=meta
                 )
 
                 return reply('success', 200, 'Role assigned successfully', {

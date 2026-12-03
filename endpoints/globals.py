@@ -343,7 +343,10 @@ def _load_user_permissions(account_uid):
 # may use exactly the endpoints below, which act on their own fleet, and
 # nothing else. Staff-only endpoints (clients, users, RBAC, audit, token and
 # product catalogue changes) answer 403 to every customer account.
-CUSTOMER_ROLES = frozenset({'customer', 'customer_tracker'})
+# A customer team's roles (customer_roles.TEAM_ROLES) are here too, so a login
+# holding one is a customer whatever its account_type says.
+CUSTOMER_ROLES = frozenset({'customer', 'customer_tracker',
+                            'client_admin', 'client_operator', 'client_viewer'})
 CUSTOMER_ACCOUNT_TYPES = frozenset({'client', 'customer', 'customer_tracker'})
 CUSTOMER_PERMISSIONS = frozenset({
     # their own devices, balance, subscriptions and payments
