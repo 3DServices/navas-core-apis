@@ -47,6 +47,7 @@ from . import waswa_fleet
 from . import waswa_knowledge
 from . import waswa_products
 from . import waswa_platform
+from . import waswa_drivers_fuel
 from . import waswa_data_auth
 from .globals import reply, _extract_account_uid
 from .waswa_data_client import DataApiError, DataClient
@@ -208,9 +209,10 @@ def _standing_instructions(prompt_version):
     return _STANDING_INSTRUCTIONS + "\n\n" + _NEEDS_INSTRUCTION
 
 
-def _tools_for(all_clients):
+def _tools_for(all_clients, is_internal=False):
     """The tool list for this caller: the company-wide tools only for staff
-    who may read every client.
+    who may read every client; a customer's own drivers and fuel tools for
+    customers (the data API pins those to the caller's own company).
 
     Everyone keeps client_uid on the fleet tools, with its short description.
     Removing it for customers was tried and measured: a customer who named
@@ -221,7 +223,9 @@ def _tools_for(all_clients):
     the long description repeated in nine tools, which is gone either way.)
     """
     if all_clients:
-        return _TOOL_SPECS + waswa_platform.TOOL_SPECS
+        return _TOOL_SPECS + waswa_platform.TOOL_SPECS + waswa_drivers_fuel.TOOL_SPECS
+    if not is_internal:
+        return _TOOL_SPECS + waswa_drivers_fuel.CUSTOMER_TOOL_SPECS
     return _TOOL_SPECS
 
 
@@ -1175,7 +1179,7 @@ def AssistantChat():
         # Company-wide figures and client lookup: offered only to staff who
         # may read every client (the data API refuses anyone else anyway).
         all_clients = bool(is_internal and caller_info.get('all_clients'))
-        turn_tools = _tools_for(all_clients)
+        turn_tools = _tools_for(all_clients, is_internal)
 
         # ── agent version ────────────────────────────────────────────
         # v2 can be picked per request so the eval harness can score both
@@ -1289,7 +1293,23 @@ def AssistantChat():
                 "client_uid. When the question is about a client, pass that "
                 "client's id exactly as written in the question; if only a "
                 "name is given, get the id with client_find first. Never "
-                "present 3D Services' own account as a client's.")})
+                "present 3D Services' own account as a client's. Clients' "
+                "drivers, which vehicle each driver is on, driver permits, and "
+                "fuel refills, losses and reviews ARE recorded on the "
+                "platform: answer those from driver_fuel_overview, "
+                "driver_assignments, fuel_refills or driver_fuel_alerts, "
+                "never from the documents.")})
+        if not is_internal:
+            # Asked about their drivers or fuel, customers were told the
+            # platform does not hold it. It does, for their own account.
+            messages.append({"role": "system", "content": (
+                "This account's drivers (who drives which vehicle, status, "
+                "permits) and fuel refills (litres, cost, stations, flagged "
+                "refills, reviews, fuel losses) ARE recorded in OLIWA. Answer "
+                "those questions from driver_fuel_overview, "
+                "driver_assignments, fuel_refills or driver_fuel_alerts, "
+                "giving only what they return; if they find nothing, say "
+                "nothing is recorded yet.")})
         if audience != 'staff':
             messages.append({"role": "system", "content": (
                 "This person is a customer, not 3D Services staff. Do not add "

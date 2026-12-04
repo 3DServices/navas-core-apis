@@ -57,8 +57,9 @@ from . import waswa_fleet
 from . import waswa_knowledge
 from . import waswa_products
 from . import waswa_platform
+from . import waswa_drivers_fuel
 from . import resources
-from .globals import reply, log_audit_event
+from .globals import reply, log_audit_event, _is_platform_admin, resolve_client_account
 from .waswa_context import _account, build_context, render_for_prompt
 
 PREFIX = '/waswa/data'
@@ -201,6 +202,21 @@ def _audit_cross_client(scope, tool_name, arguments):
             meta={'tool': tool_name, 'client_uid': target})
     except Exception:       # noqa: BLE001 - the audit write must not lose the answer
         current_app.logger.exception('waswa: cross-client audit write failed')
+
+
+def _audit_driver_fuel_read(tool_name, arguments):
+    """Record a staff read of clients' drivers or refills, in the CMS audit
+    only: no tenant, so the client's own audit list never shows it (the same
+    rule as the CMS Driver & Fuel Monitor). Never breaks the call."""
+    target = waswa_drivers_fuel.audit_target(tool_name, arguments)
+    try:
+        log_audit_event(
+            actor=_account_uid(), action='WASWA_DRIVER_FUEL_READ',
+            obj=f'Waswa {tool_name} on {target}',
+            domain='AI', tenant_id=None,
+            meta={'tool': tool_name, 'client_uid': target})
+    except Exception:       # noqa: BLE001 - the audit write must not lose the answer
+        current_app.logger.exception('waswa: driver/fuel audit write failed')
 
 
 def _clients_in(result):
@@ -674,6 +690,51 @@ def run_tool(name):
                                  'all clients. Say you cannot share them.')}
         else:
             result = waswa_platform.dispatch(name, arguments, _conn())
+        return reply('success', 200, 'OK', {'owner': 'platform',
+                                               'result': _plain(result)})
+
+    if name in waswa_drivers_fuel.TOOLS:
+        who = _who()
+        if who is None:
+            return reply('error', 403, 'This account is not active.', '')
+        if not who.get('is_internal'):
+            # A client's own users (console, mobile app): their own company's
+            # drivers and refills only -- the company the app's driver and
+            # fuel screens use, decided here, never by the model. Any login of
+            # the company may read them, as in the app.
+            with _conn().cursor() as cur:
+                own = resolve_client_account(cur, _account_uid())
+            if not own:
+                result = {'found': False,
+                          'reason': ('This login is not part of a client account, '
+                                     'so it has no drivers or fuel records.')}
+            else:
+                result = waswa_drivers_fuel.dispatch(
+                    name, arguments, _conn(), {waswa_drivers_fuel.DRIVERS,
+                                               waswa_drivers_fuel.FUEL},
+                    only_client=own)
+                asked = str(arguments.get('client_uid') or '').strip()
+                if asked and asked != own and isinstance(result, dict):
+                    result = dict(result, account_note=(
+                        f'The id {asked[:80]} was ignored: this login can only '
+                        "read its own account's drivers and fuel, and these "
+                        'are its own. Say so; say nothing about the other id.'))
+            return reply('success', 200, 'OK', {'owner': 'fleet',
+                                                   'result': _plain(result)})
+        # Every client's drivers and refills: staff who may read every client
+        # AND hold drivers.monitor / fuel.monitor (as in the CMS Monitor).
+        if not waswa_answers.can(who, waswa_answers.PERM_ALL_CLIENTS):
+            result = {'found': False,
+                      'reason': ('Driver and fuel records of clients are only '
+                                 'for 3D Services staff with access to all '
+                                 'clients. Say you cannot share them.')}
+        else:
+            allowed = waswa_drivers_fuel.allowed_for(
+                who, _is_platform_admin(who.get('role'), who.get('account_type')))
+            result = waswa_drivers_fuel.refusal(name, allowed)
+            if result is None:
+                result = waswa_drivers_fuel.dispatch(name, arguments, _conn(), allowed)
+                _audit_driver_fuel_read(name, arguments)
         return reply('success', 200, 'OK', {'owner': 'platform',
                                                'result': _plain(result)})
 

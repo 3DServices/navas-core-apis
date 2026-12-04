@@ -742,6 +742,126 @@ def test_platform_tools_are_offered_only_to_all_client_staff():
     assert 'platform_summary' in run(ALL_CLIENTS_STAFF)
     assert 'platform_summary' not in run(dict(ALL_CLIENTS_STAFF, all_clients=False))
     assert 'platform_summary' not in run(CUSTOMER)
+    # The driver and fuel tools: all-client staff, and customers (pinned to
+    # their own company by the data API); not staff without all-client access.
+    for tool in ('driver_fuel_overview', 'driver_assignments', 'fuel_refills', 'driver_fuel_alerts'):
+        assert tool in run(ALL_CLIENTS_STAFF), tool
+        assert tool not in run(dict(ALL_CLIENTS_STAFF, all_clients=False)), tool
+        assert tool in run(CUSTOMER), tool
+
+
+def test_customers_get_the_own_account_wording_of_the_driver_and_fuel_tools():
+    from endpoints import waswa_drivers_fuel as wdf
+    customer = assistant._tools_for(False, is_internal=False)
+    staff = assistant._tools_for(True, is_internal=True)
+    for spec in wdf.CUSTOMER_TOOL_SPECS:
+        assert spec in customer
+        assert 'staff' not in spec['function']['description'].lower()
+        assert 'Not needed' in spec['function']['parameters']['properties']['client_uid']['description']
+    assert not any(s in staff for s in wdf.CUSTOMER_TOOL_SPECS)
+    # Staff without all-client access get neither.
+    names = {t['function']['name'] for t in assistant._tools_for(False, is_internal=True)}
+    assert not names & wdf.TOOLS
+
+
+# ── clients' drivers and fuel (waswa_drivers_fuel) ──────────────────────────
+
+def _driver_fuel_call(who, name='driver_assignments', arguments=None, own='OWN-CLIENT'):
+    """Run a driver/fuel tool through the data API; returns (result, ran, audits).
+    ran: (tool, allowed permissions, only_client) for each run."""
+    from endpoints import waswa_drivers_fuel as wdf
+    client, patch, calls = _data_api(who, policy=None if who is None else 'OPEN')
+    ran = []
+    patch(wdf, 'dispatch', lambda n, a, conn, allowed, only_client=None:
+          ran.append((n, sorted(allowed), only_client)) or {'found': True})
+    patch(api, 'resolve_client_account', lambda cur, uid: own)
+    try:
+        resp = client.post(f'/waswa/data/tools/{name}', headers={'Authorization': 'Bearer t'},
+                           json={'arguments': arguments or {}})
+    finally:
+        patch.restore()
+    body = resp.get_json()
+    result = body['data']['result'] if resp.status_code == 200 else None
+    return result, ran, calls['audit']
+
+
+def test_staff_driver_and_fuel_reads_need_all_clients_and_the_monitor_permission():
+    both = set(ALL) | {'drivers.monitor', 'fuel.monitor'}
+    cases = (
+        ({'is_internal': True, 'is_admin': False, '_granted': both}, True),
+        # all-client Waswa access alone is not enough
+        ({'is_internal': True, 'is_admin': False, '_granted': set(ALL)}, False),
+        # the monitor permission without all-client access is not enough
+        ({'is_internal': True, 'is_admin': False, '_granted': {wa.PERM_STAFF, 'drivers.monitor'}}, False),
+    )
+    for who, allowed in cases:
+        result, ran, _ = _driver_fuel_call(who)
+        assert (result == {'found': True}) is allowed, who
+        assert bool(ran) is allowed, who
+        if allowed:
+            assert ran[0][2] is None                 # staff are not pinned
+        else:
+            assert result['found'] is False and 'cannot share' in result['reason']
+
+
+def test_an_inactive_account_gets_no_driver_or_fuel_records():
+    result, ran, _ = _driver_fuel_call(None)
+    assert result is None and ran == []
+
+
+def test_a_customer_reads_only_their_own_companys_drivers_and_fuel():
+    customer = {'is_internal': False, 'is_admin': False,
+                '_granted': {'drivers.monitor', 'fuel.monitor'}}     # ticked or not
+    for tool in ('driver_fuel_overview', 'driver_assignments', 'fuel_refills', 'driver_fuel_alerts'):
+        result, ran, audits = _driver_fuel_call(customer, tool)
+        assert result == {'found': True}, tool
+        assert ran == [(tool, ['drivers.monitor', 'fuel.monitor'], 'OWN-CLIENT')], tool
+        assert audits == []                          # their own data: nothing to audit
+
+
+def test_a_customer_naming_another_client_still_gets_only_their_own():
+    customer = {'is_internal': False, 'is_admin': False, '_granted': set()}
+    result, ran, _ = _driver_fuel_call(customer, 'fuel_refills', {'client_uid': 'SOMEONE-ELSE'})
+    assert ran[0][2] == 'OWN-CLIENT'
+    assert 'SOMEONE-ELSE was ignored' in result['account_note']
+    # Their own id is not "ignored".
+    result, _, _ = _driver_fuel_call(customer, 'fuel_refills', {'client_uid': 'OWN-CLIENT'})
+    assert 'account_note' not in result
+
+
+def test_a_customer_login_with_no_company_gets_no_records():
+    customer = {'is_internal': False, 'is_admin': False, '_granted': set()}
+    result, ran, _ = _driver_fuel_call(customer, own=None)
+    assert ran == [] and result['found'] is False
+
+
+def test_a_platform_admin_needs_no_monitor_permission():
+    who = {'is_internal': True, 'is_admin': True, 'role': 'super_admin',
+           'account_type': 'inhouse', '_granted': set(ALL)}
+    result, ran, _ = _driver_fuel_call(who, 'fuel_refills')
+    assert result == {'found': True}
+    assert ran == [('fuel_refills', ['drivers.monitor', 'fuel.monitor'], None)]
+
+
+def test_each_monitor_permission_opens_only_its_own_tools():
+    fuel_only = {'is_internal': True, 'is_admin': False, '_granted': set(ALL) | {'fuel.monitor'}}
+    assert _driver_fuel_call(fuel_only, 'fuel_refills')[0] == {'found': True}
+    assert _driver_fuel_call(fuel_only, 'driver_assignments')[0]['found'] is False
+    result, ran, _ = _driver_fuel_call(fuel_only, 'driver_fuel_alerts')
+    assert result == {'found': True} and ran == [('driver_fuel_alerts', ['fuel.monitor'], None)]
+
+
+def test_a_driver_or_fuel_read_is_audited_for_the_cms_only():
+    who = {'is_internal': True, 'is_admin': False,
+           '_granted': set(ALL) | {'drivers.monitor', 'fuel.monitor'}}
+    _, _, audits = _driver_fuel_call(who, 'driver_assignments', {'client_uid': 'C-9'})
+    assert len(audits) == 1
+    assert audits[0]['tenant_id'] is None            # the client never sees it
+    assert audits[0]['action'] == 'WASWA_DRIVER_FUEL_READ'
+    assert audits[0]['meta']['client_uid'] == 'C-9'
+    # A refused call is not a read.
+    _, _, audits = _driver_fuel_call({'is_internal': True, 'is_admin': False, '_granted': set(ALL)})
+    assert audits == []
 
 
 if __name__ == '__main__':
