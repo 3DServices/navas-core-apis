@@ -16,6 +16,8 @@ import time
 import psycopg2
 from . import db_pool
 import redis
+from redis.backoff import NoBackoff
+from redis.retry import Retry
 from flask import current_app, jsonify
 
 LIVE_ONLINE_TIMEOUT_S = int(os.environ.get("LIVE_ONLINE_TIMEOUT_S", "900"))
@@ -35,8 +37,12 @@ REDIS_PORT = int(os.environ.get("REDIS_PORT", "6379"))
 def _redis():
     global _redis_client
     if _redis_client is None:
+        # One quick retry, no back-off. redis-py's default retries with
+        # back-off turned an unreachable Redis into a 26 s wait on every live
+        # read (measured); with this it fails in about 4 s.
         _redis_client = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=0, socket_timeout=2,
-                                    socket_connect_timeout=2, decode_responses=True)
+                                    socket_connect_timeout=2, decode_responses=True,
+                                    retry=Retry(NoBackoff(), 1))
     return _redis_client
 
 

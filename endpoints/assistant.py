@@ -36,6 +36,7 @@ import os
 import re
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 import requests
 from flask import Blueprint, request, current_app
@@ -45,6 +46,8 @@ from . import waswa_console
 from . import waswa_fleet
 from . import waswa_knowledge
 from . import waswa_products
+from . import waswa_platform
+from . import waswa_drivers_fuel
 from . import waswa_data_auth
 from .globals import reply, _extract_account_uid
 from .waswa_data_client import DataApiError, DataClient
@@ -102,6 +105,169 @@ def _tidy_source_line(text, keep):
 # Retries for a dropped connection to OpenRouter, and the pause before each.
 _CONNECT_RETRIES = 2
 _RETRY_BACKOFF = (0.6, 1.5)
+
+# Busy or briefly failing upstream (429/502/503): retried the same number of
+# times, waiting Retry-After when OpenRouter sends one, capped so a turn never
+# sits idle for long.
+_RETRY_STATUSES = frozenset({429, 502, 503})
+_RETRY_AFTER_MAX = 5.0
+
+# One model call may take this long, and a whole turn -- every model call and
+# tool round together -- this long. Past the turn's budget no more tools are
+# run and the model answers from what it has; a reply the person waits minutes
+# for is worse than one that says what it could not check.
+_CALL_TIMEOUT = 45
+_TURN_SECONDS = max(30, int(os.environ.get('WASWA_TURN_SECONDS', '100') or 100))
+# A tool round is only started with at least this much of the turn left.
+_ROUND_RESERVE = 25
+
+# Longest question accepted, in characters.
+_MAX_MESSAGE_CHARS = max(200, int(os.environ.get('WASWA_MAX_MESSAGE_CHARS', '2000') or 2000))
+
+# Any one tool result or fleet note handed to the model, in characters. A large
+# fleet's full status used to go in whole and could overflow the model's
+# context, which failed every question about it.
+_TOOL_RESULT_MAX_CHARS = max(2000, int(os.environ.get('WASWA_TOOL_RESULT_MAX_CHARS', '12000') or 12000))
+
+
+# A client id as staff paste it: a base64-style account id
+# ('MTUzMDc1MDE2NDA0NTUyNjUy') or a UUID. Letters AND digits, so plates, IMEIs
+# and ordinary words never match.
+_CLIENT_ID = re.compile(
+    r'\b(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{20,40}\b'
+    r'|\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b')
+
+
+# Instructions every turn carries, as ONE block (they were six separate
+# messages). Each paragraph is a rule a real answer once broke; the wording is
+# shorter, the rules are the same:
+#   vehicles     -- "why is a vehicle offline?" got a textbook answer with no
+#                   lookup; ambiguous vehicles must be asked about, not guessed
+#   documents    -- 2,679 approved chunks went unread because nothing said so
+#   unavailable  -- a failed read was once reported as "you have no vehicles"
+#   date ranges  -- unit_trips and fleet_activity cover different windows
+#   totals       -- overviews listed every status but never said "5 vehicles"
+#   (needs is separate: see _NEEDS_INSTRUCTION)
+_STANDING_INSTRUCTIONS = (
+    "VEHICLES: for any question about a vehicle, unit or trip, call unit_find "
+    "first and answer from the account's actual data, never from general "
+    "knowledge. If several units match, or none was named, ask which one and "
+    "stop -- do not guess and do not answer generically instead. State the "
+    "figures the tools return, including when a unit last reported and how "
+    "long ago.\n\n"
+    "DOCUMENTS: for how the platform works, a term, policy, procedure, "
+    "product, billing, tokens, support or who to contact, search "
+    "knowledge_search FIRST and answer from what it returns, not from general "
+    "telematics knowledge: a plausible answer that is not what NAVAS does is "
+    "worse than none. If it finds nothing, say so and offer someone who can "
+    "help.\n\n"
+    "UNAVAILABLE: if a tool result contains \"unavailable\": true, the system "
+    "could not read that data. Say you cannot check it right now. Never turn "
+    "it into a count, a zero or \"you have none\" -- a figure you did not read "
+    "is worse than admitting the outage.\n\n"
+    "DATE RANGES: trip counts, distances and fleet totals are always for a "
+    "date range, and every tool result carries the from/to it used. Say the "
+    "range with the figure (\"16 trips between 25 Sep and 2 Oct\", not \"16 "
+    "trips last week\"). If two results cover different ranges, do not "
+    "reconcile them: say what each covers.\n\n"
+    "TOTALS: when you list or break down items -- vehicles by status, "
+    "geofences, alerts, units -- open with the total (\"You have 5 vehicles: "
+    "...\", \"You have 9 geofences: ...\"), then the breakdown. A list "
+    "without its total leaves the person to count.")
+
+
+# Product recommendations (upsell / downsell). Stored prompts before v10 said
+# "do not raise sales opportunities" while this paragraph, added after them,
+# told the model to recommend: the two contradicted each other on every turn.
+# Prompt v10 carries ONE reconciled policy itself, so this paragraph is added
+# only while the active prompt is older than v10 -- production, still on v9,
+# behaves exactly as before until v10 is activated.
+_NEEDS_INSTRUCTION = (
+    "NEEDS: when someone describes a problem a product could solve (fuel "
+    "loss, driver behaviour, theft, idle or misused vehicles, compliance, "
+    "maintenance), call product_search with their words and recommend at "
+    "most two fitting products, saying what each does for their problem and, "
+    "where the account context shows it, why it suits their fleet. When "
+    "someone finds it too costly, look up with app_guide_search and "
+    "knowledge_search how to keep the service for less (pausing tracking on "
+    "unused vehicles, turning auto-renew off, listing idle vehicles on VEBA) "
+    "and suggest what fits. Either way recommend only what a tool returned, "
+    "never invent a product or feature, never quote or compare prices (offer "
+    "sales), and do not push: one clear suggestion with its reason.")
+
+_PROMPT_WITH_SALES_POLICY = 10
+
+
+def _standing_instructions(prompt_version):
+    """The standing block for this prompt version (see _NEEDS_INSTRUCTION)."""
+    try:
+        has_policy = int(prompt_version or 0) >= _PROMPT_WITH_SALES_POLICY
+    except (TypeError, ValueError):
+        has_policy = False
+    if has_policy:
+        return _STANDING_INSTRUCTIONS
+    return _STANDING_INSTRUCTIONS + "\n\n" + _NEEDS_INSTRUCTION
+
+
+def _tools_for(all_clients, is_internal=False):
+    """The tool list for this caller: the company-wide tools only for staff
+    who may read every client; a customer's own drivers and fuel tools for
+    customers (the data API pins those to the caller's own company).
+
+    Everyone keeps client_uid on the fleet tools, with its short description.
+    Removing it for customers was tried and measured: a customer who named
+    another client's id then had it put into unit_find's search text, which
+    found nothing, and was told "no vehicles registered to client X" -- a
+    false statement about another account. With the parameter the data API
+    drops the id and says so, and the answer is right. (The saving came from
+    the long description repeated in nine tools, which is gone either way.)
+    """
+    if all_clients:
+        return _TOOL_SPECS + waswa_platform.TOOL_SPECS + waswa_drivers_fuel.TOOL_SPECS
+    if not is_internal:
+        return _TOOL_SPECS + waswa_drivers_fuel.CUSTOMER_TOOL_SPECS
+    return _TOOL_SPECS
+
+
+def _guide_for(surface):
+    """The app guide app_guide_search reads for a question from [surface]:
+    the web console's for the console, the mobile app's for everything else
+    (the mobile app, and the CMS, whose staff ask how customers do things)."""
+    return 'oliwa-web' if surface == 'oliwa_console' else 'oliwa-mobile'
+
+
+def _named_client(message):
+    """The one client id in a staff question, or None (none, or several)."""
+    found = {m.group(0) for m in _CLIENT_ID.finditer(message or '')}
+    return found.pop() if len(found) == 1 else None
+
+
+def _for_model(value):
+    """[value] as JSON for the model, cut to _TOOL_RESULT_MAX_CHARS with a
+    note saying so, so a long list is never read as the whole list."""
+    text = json.dumps(value, default=str, ensure_ascii=False)
+    if len(text) <= _TOOL_RESULT_MAX_CHARS:
+        return text
+    return (text[:_TOOL_RESULT_MAX_CHARS]
+            + f'\n[TRUNCATED: {len(text) - _TOOL_RESULT_MAX_CHARS} more characters '
+              'were not shown. This is NOT the complete result: do not count or '
+              'total from it, and say the list is longer than what you can see.]')
+
+
+class _Usage:
+    """Tokens the model used across every call in one turn."""
+
+    def __init__(self):
+        self.prompt = 0
+        self.completion = 0
+
+    def add(self, outcome):
+        usage = (outcome or {}).get('usage') or {}
+        try:
+            self.prompt += int(usage.get('prompt_tokens') or 0)
+            self.completion += int(usage.get('completion_tokens') or 0)
+        except (TypeError, ValueError):
+            pass
 
 # Product tools (Phase 2) and document retrieval (Phase 3) are one list to the
 # model. Order matters a little: the product tools come first so that a question
@@ -202,11 +368,12 @@ def _active_prompt(data):
         return _FALLBACK_PROMPT, None
 
 
-def _resume_or_open_conversation(data, surface, requested_uid):
-    """A conversation_uid, resuming the caller's recent one if any. The data
-    API decides whose conversations those are, from the token."""
+def _resume_or_open_conversation(data, surface, requested_uid, fresh=False):
+    """A conversation_uid, resuming the caller's recent one unless [fresh]
+    (the person pressed "New chat"). The data API decides whose conversations
+    those are, from the token."""
     try:
-        return data.open_conversation(surface, requested_uid)
+        return data.open_conversation(surface, requested_uid, fresh=fresh)
     except DataApiError as error:
         _log('conversation not opened: %s', error)
         return None
@@ -217,10 +384,31 @@ def _stored_history(data, conversation_uid, limit=_MAX_HISTORY):
     if not conversation_uid:
         return []
     try:
-        return data.history(conversation_uid, limit)
+        return _trim_history(data.history(conversation_uid, limit))
     except DataApiError as error:
         _log('history not read: %s', error)
         return []
+
+
+# Older answers in the history are cut to this many characters; the latest
+# answer is kept whole, because a follow-up ("the second one", "which one?")
+# usually refers to it. A long fleet list from three turns ago was otherwise
+# sent again, in full, with every later model call.
+_HISTORY_ANSWER_CHARS = 1200
+
+
+def _trim_history(messages):
+    last_answer = max((i for i, m in enumerate(messages)
+                       if m.get('role') == 'assistant'), default=None)
+    out = []
+    for i, message in enumerate(messages):
+        content = str(message.get('content') or '')
+        if (message.get('role') == 'assistant' and i != last_answer
+                and len(content) > _HISTORY_ANSWER_CHARS):
+            message = dict(message, content=content[:_HISTORY_ANSWER_CHARS]
+                           + ' [... earlier answer shortened]')
+        out.append(message)
+    return out
 
 
 def _record_turn(data, conversation_uid, role, content, **fields):
@@ -453,7 +641,7 @@ def _strict_fleet_read(data, tool_name, arguments):
         raise
 
 
-def _prefetch_fleet(message, data):
+def _prefetch_fleet(message, data, client_uid=None):
     """Read the account's fleet before the model is asked anything.
 
     Returns (notes, evidence) — notes are system messages to append, evidence
@@ -464,14 +652,21 @@ def _prefetch_fleet(message, data):
     how it is doing. Everything else stays a tool call, because a range of trips
     or a route probe is too expensive to do speculatively.
     """
+    # Staff asking about a named client: read THAT client, not 3D Services'
+    # own account (the data API decides whether the caller may).
+    def read(tool_name, arguments):
+        if client_uid:
+            arguments = dict(arguments, client_uid=client_uid)
+        return _strict_fleet_read(data, tool_name, arguments)
+
     notes, evidence = [], []
     if not _FLEET_QUESTION.search(str(message or '')):
         return notes, evidence
 
     named = _plate_or_imei(message)
     try:
-        found = _strict_fleet_read(
-            data, 'unit_find', {'query': named} if named else {})
+        found = read(
+            'unit_find', {'query': named} if named else {})
     except _FleetUnavailable as error:
         _log('fleet prefetch: register unreachable (%s)', error)
         notes.append(
@@ -485,11 +680,21 @@ def _prefetch_fleet(message, data):
         _log('fleet prefetch failed: %s: %s', error.__class__.__name__, error)
         return notes, evidence
 
-    evidence.append(('fleet', f'unit_find({named or "all"}, prefetched)', 1))
-    notes.append(
-        "This account's own vehicles, read from the database just now — not "
-        "from the screen, and not from your training. Answer from these "
-        "figures:\n" + json.dumps(found, default=str, ensure_ascii=False))
+    if found.get('searched_all_clients'):
+        # Staff with access to every client, a plate or IMEI and no client
+        # named: the match came from every client's fleet.
+        evidence.append(('fleet', f'unit_find({named}, prefetched, all clients)', 1))
+        notes.append(
+            "Vehicles matching what they named, searched across ALL clients "
+            "just now (staff). Each carries its client: say which client a "
+            "vehicle belongs to, and never present it as 3D Services' own:\n"
+            + _for_model(found))
+    else:
+        evidence.append(('fleet', f'unit_find({named or "all"}, prefetched)', 1))
+        notes.append(
+            "This account's own vehicles, read from the database just now — not "
+            "from the screen, and not from your training. Answer from these "
+            "figures:\n" + _for_model(found))
 
     # One named vehicle, unambiguous: fetch how it is doing too, since that is
     # what "why is it offline" and "where is it" both need.
@@ -498,7 +703,7 @@ def _prefetch_fleet(message, data):
         imei = units[0].get('imei')
         if imei:
             try:
-                status = _strict_fleet_read(data, 'unit_status', {'imei': imei})
+                status = read('unit_status', {'imei': imei})
             except _FleetUnavailable as error:
                 _log('status prefetch: unreachable (%s)', error)
                 status = None
@@ -511,7 +716,7 @@ def _prefetch_fleet(message, data):
                     "Its current state, measured just now. last_reported_at and "
                     "last_position.at are LOCAL times. State these figures; if a "
                     "field is null say it could not be read rather than filling "
-                    "the gap:\n" + json.dumps(status, default=str, ensure_ascii=False))
+                    "the gap:\n" + _for_model(status))
     elif named and len(units) > 1:
         # Only an ambiguity when they actually named a vehicle. Without the
         # `named` guard this fired on every fleet-wide question too --
@@ -526,7 +731,7 @@ def _prefetch_fleet(message, data):
     # sample: the whole fleet's state is already in front of it.
     if _LIVENESS_QUESTION.search(str(message or '')) and len(units) > 1:
         try:
-            live = _strict_fleet_read(data, 'fleet_liveness', {})
+            live = read('fleet_liveness', {})
         except _FleetUnavailable as error:
             _log('liveness prefetch: unreachable (%s)', error)
             notes.append(
@@ -547,7 +752,7 @@ def _prefetch_fleet(message, data):
                 "no others. A unit under could_not_read was not reached and "
                 "must not be called offline. Never describe a unit as "
                 "reporting or online if its hours_since_last_report says "
-                "otherwise:\n" + json.dumps(live, default=str, ensure_ascii=False))
+                "otherwise:\n" + _for_model(live))
 
     # Moving / parked / idling NOW: the whole fleet's state, by the rule the
     # dashboard and Live Monitoring use. Without it the model counted units
@@ -555,7 +760,7 @@ def _prefetch_fleet(message, data):
     # Monitoring's 2).
     if _MOTION_QUESTION.search(str(message or '')) and len(units) > 1:
         try:
-            motion = _strict_fleet_read(data, 'fleet_status', {})
+            motion = read('fleet_status', {})
         except _FleetUnavailable as error:
             _log('motion prefetch: unreachable (%s)', error)
             notes.append(
@@ -574,26 +779,30 @@ def _prefetch_fleet(message, data):
                 "idling / parked / offline counts from these figures and no "
                 "others; reporting is not moving. A unit under unread was not "
                 "reached and must not be called offline:\n"
-                + json.dumps(motion, default=str, ensure_ascii=False))
+                + _for_model(motion))
 
     return notes, evidence
 
 
-def _call_model(messages, allow_tools=True, force_tools=False):
+def _call_model(messages, allow_tools=True, force_tools=False, deadline=None,
+                tools=None):
     """One round trip to OpenRouter.
 
     With allow_tools=False the tools stay declared (earlier turns in
     `messages` may reference them) but tool_choice='none' makes the model
     answer in text. Used when the tool-round budget runs out.
 
-    Returns {'status': 'ok', 'message': ..., 'finish_reason': ...} or
-    {'status': 'error', 'code': ..., 'message': <user-facing text>}.
+    [deadline]: time.monotonic() by which the whole turn must be done; the
+    call's timeout shrinks to fit, and no call starts once it has passed.
+
+    Returns {'status': 'ok', 'message': ..., 'finish_reason': ..., 'usage': ...}
+    or {'status': 'error', 'code': ..., 'message': <user-facing text>}.
     Every error is logged with its real cause.
     """
     payload = {
         "model": OPENROUTER_MODEL,
         "messages": messages,
-        "tools": _TOOL_SPECS,
+        "tools": tools or _TOOL_SPECS,
         "max_tokens": 1200,
         "temperature": 0.3,
     }
@@ -608,16 +817,26 @@ def _call_model(messages, allow_tools=True, force_tools=False):
     # tool calls, and from the outside that is indistinguishable between "the
     # code is not running", "the gate said no" and "the model ignored us".
     # One line removes the guessing.
-    _log('-> model: %s tools, tool_choice=%s', len(_TOOL_SPECS),
+    _log('-> model: %s tools, tool_choice=%s', len(payload['tools']),
          payload.get('tool_choice', 'auto (not forced)'))
 
     # A dropped connection (RemoteDisconnected, SSL EOF, reset) is usually a
     # blip on the network between here and OpenRouter, so it is retried a
-    # couple of times before the person sees an error. A timeout is not
-    # retried: the model may still be working, and waiting 45s twice is worse
-    # than saying so.
+    # couple of times before the person sees an error. So is HTTP 429/502/503
+    # (busy or briefly failing upstream), after Retry-After or a short pause,
+    # while the turn has time for it. A timeout is not retried: the model may
+    # still be working, and waiting twice is worse than saying so.
+    too_slow = {'status': 'error', 'code': 504,
+                'message': 'Waswa took too long to answer. Please try again.'}
     resp = None
     for attempt in range(1 + _CONNECT_RETRIES):
+        timeout = _CALL_TIMEOUT
+        if deadline is not None:
+            timeout = min(timeout, deadline - time.monotonic())
+            if timeout < 3:
+                _log('turn time budget spent before a model call (model=%s)',
+                     OPENROUTER_MODEL)
+                return too_slow
         try:
             resp = requests.post(
                 OPENROUTER_URL,
@@ -628,13 +847,12 @@ def _call_model(messages, allow_tools=True, force_tools=False):
                     "Content-Type": "application/json",
                 },
                 json=payload,
-                timeout=45,
+                timeout=timeout,
             )
-            break
         except requests.Timeout:
-            _log('OpenRouter timed out after 45s (model=%s)', OPENROUTER_MODEL)
-            return {'status': 'error', 'code': 504,
-                    'message': 'Waswa took too long to answer. Please try again.'}
+            _log('OpenRouter timed out after %.0fs (model=%s)', timeout,
+                 OPENROUTER_MODEL)
+            return too_slow
         except requests.RequestException as error:
             if attempt < _CONNECT_RETRIES:
                 _log('OpenRouter connection dropped (%s), retrying %s/%s',
@@ -646,6 +864,14 @@ def _call_model(messages, allow_tools=True, force_tools=False):
             return {'status': 'error', 'code': 502,
                     'message': "Waswa couldn't reach its AI service just now "
                                "(a network drop). Please try again."}
+        if resp.status_code in _RETRY_STATUSES and attempt < _CONNECT_RETRIES:
+            wait = _retry_after(resp, _RETRY_BACKOFF[attempt])
+            if deadline is None or time.monotonic() + wait + 3 < deadline:
+                _log('OpenRouter HTTP %s, retrying in %.1fs (%s/%s)',
+                     resp.status_code, wait, attempt + 1, _CONNECT_RETRIES)
+                time.sleep(wait)
+                continue
+        break
 
     if resp.status_code != 200:
         _log('OpenRouter HTTP %s (model=%s): %s', resp.status_code,
@@ -678,7 +904,18 @@ def _call_model(messages, allow_tools=True, force_tools=False):
 
     return {'status': 'ok',
             'message': choices[0].get("message") or {},
-            'finish_reason': choices[0].get("finish_reason")}
+            'finish_reason': choices[0].get("finish_reason"),
+            'usage': body.get('usage') or {}}
+
+
+def _retry_after(resp, default):
+    """Seconds to wait before retrying [resp]: its Retry-After if it gave a
+    number of seconds, else [default]; never more than _RETRY_AFTER_MAX."""
+    try:
+        wait = float(resp.headers.get('Retry-After', ''))
+    except (TypeError, ValueError):
+        wait = default
+    return max(0.0, min(wait, _RETRY_AFTER_MAX))
 
 
 def _evidence_arg(arguments):
@@ -709,6 +946,18 @@ def _unknown_report(context):
     ]
 
 
+# Up to 35 characters, as branding_rules.NAME_MAX allows.
+_NAME_OK = re.compile(r"^[A-Za-z][A-Za-z0-9 '\-]{1,34}$")
+
+
+def _assistant_name(context):
+    """The client's name for the assistant, from the account context; "Waswa"
+    when there is none or it does not look like one (it goes into the prompt,
+    so nothing but a plain name is let through)."""
+    name = str((context or {}).get('assistant_name') or '').strip()
+    return name if _NAME_OK.match(name) else 'Waswa'
+
+
 def _fetch_context(store, surface):
     """The account context from the data API, or a context that says why
     there is none. Never raises: like build_context, a failure degrades the
@@ -717,11 +966,70 @@ def _fetch_context(store, surface):
         return store.context(surface)
     except DataApiError as error:
         _log('account context not read: %s', error)
-        reason = f'the data API could not assemble it: {error}'
+        reason = 'the data API could not assemble it just now'
         degraded = {'known': {'surface': surface},
                     'unknown': {'context_assembly': reason}}
         return {'scope': {}, 'rendered': render_for_prompt(degraded),
                 'zero_state_note': None, 'unknown': _unknown_report(degraded)}
+
+
+_LIMIT_MESSAGES = {
+    'per_minute': "You're sending questions faster than Waswa can answer. "
+                  "Please wait a minute and try again.",
+    'per_hour': "You've asked Waswa a lot of questions this hour. Please try "
+                "again a little later.",
+    'per_day': "You've reached today's limit of questions to Waswa. Please "
+               "try again tomorrow.",
+    'account_tokens': "You've reached today's limit for Waswa. Please try "
+                      "again tomorrow.",
+    'total_tokens': "Waswa is not taking new questions just now. Please try "
+                    "again later.",
+}
+
+
+def _over_limit(outcome):
+    """A 429 reply when this account may not ask again yet, else None.
+    [outcome] is (allowance, error) from _in_parallel.
+
+    If the limits cannot be read the question goes ahead and the failure is
+    logged: an outage of the counter must not become an outage of Waswa.
+    """
+    allowance, error = outcome
+    if error is not None:
+        _log('limits not read, allowing this turn: %s', error)
+        return None
+    allowance = allowance or {}
+    if allowance.get('allowed', True):
+        return None
+    reason = allowance.get('reason') or 'per_minute'
+    _log('turn refused: limit %s reached', reason)
+    resp, status = reply('error', 429, _LIMIT_MESSAGES.get(
+        reason, _LIMIT_MESSAGES['per_minute']),
+        {'limit': reason, 'retry_after': allowance.get('retry_after')})
+    if allowance.get('retry_after'):
+        resp.headers['Retry-After'] = str(int(allowance['retry_after']))
+    return resp, status
+
+
+def _in_parallel(**jobs):
+    """Run independent data API calls at the same time.
+
+    {name: callable} -> {name: (result, error)}; error is the DataApiError a
+    job raised, else None. Any other exception is a bug and is re-raised.
+    Each job runs inside this app's context, so the helpers' logging works.
+    """
+    app = current_app._get_current_object()
+
+    def run(job):
+        with app.app_context():
+            try:
+                return job(), None
+            except DataApiError as error:
+                return None, error
+
+    with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+        futures = {name: pool.submit(run, job) for name, job in jobs.items()}
+    return {name: future.result() for name, future in futures.items()}
 
 
 # ── Endpoints ───────────────────────────────────────────────────────────────
@@ -823,6 +1131,14 @@ def AssistantChat():
         user_message = str(data.get("message", "")).strip()
         if not user_message:
             return reply("error", 400, "A message is required.", "")
+        if len(user_message) > _MAX_MESSAGE_CHARS:
+            return reply("error", 400,
+                         f"Please keep your question under {_MAX_MESSAGE_CHARS} "
+                         "characters.", "")
+        # Everything this turn does -- every model call and tool round --
+        # must finish by this time.
+        deadline = time.monotonic() + _TURN_SECONDS
+        usage = _Usage()
 
         surface = str(data.get("surface") or "mobile").strip().lower()[:20]
         # The CMS screen a staff question came from ("Billing", "SIM Cards"),
@@ -830,16 +1146,9 @@ def AssistantChat():
         # nothing and is never trusted for access. Letters, digits, spaces and
         # a little punctuation, 60 characters at most.
         module = re.sub(r"[^A-Za-z0-9 &/+.\-]", "", str(data.get("module") or ""))[:60].strip()
-        # ── agent version ────────────────────────────────────────────
-        # v2 is selected per request so the eval harness can score both
-        # versions in one pass, with no restart between them. Absent the
-        # flag every `if _v2` below is false and v1 runs exactly as before.
-        agent_version = str(
-            data.get("agent_version")
-            or os.environ.get("WASWA_AGENT_VERSION", "v1")).strip().lower()
-        _v2 = (agent_version == 'v2')
 
         requested_conversation = data.get("conversation_uid")
+        start_fresh = data.get("new_conversation") is True
         # data.get("context") and data.get("history") are accepted for
         # backward compatibility and deliberately ignored — see the module
         # docstring. Both are resolved server-side.
@@ -849,27 +1158,70 @@ def AssistantChat():
         # account just authenticated and for nothing else.
         store = DataClient(waswa_data_auth.mint(account_uid))
 
-        context = _fetch_context(store, surface)
-
-        conversation_uid = _resume_or_open_conversation(
-            store, surface, requested_conversation)
-
-        # Read prior turns BEFORE recording this one, or the new message would
-        # appear twice in what we send the model.
-        history = _stored_history(store, conversation_uid)
-
-        _record_turn(store, conversation_uid, 'user', user_message)
-
         # Who this is decides what Waswa may read to them: staff-only
         # documents and corrections reach staff, never a fleet customer. The
         # data API applies the same audience to every search and correction
         # itself; here it shapes the wording and the pricing check below.
-        try:
-            audience = store.audience()
-        except DataApiError as error:
-            # The narrower audience: unable to tell, treat as a customer.
-            _log('audience not read, treating as customer: %s', error)
-            audience = 'everyone'
+        # Who is asking, and whether they may ask now: read at the same time.
+        early = _in_parallel(caller=store.caller, allowance=store.allowance)
+        caller_info, error = early['caller']
+        if error is not None:
+            # The narrower answer: unable to tell, treat as a customer.
+            _log('caller not read, treating as customer: %s', error)
+            caller_info = {}
+        audience = caller_info.get('audience') or 'everyone'
+        is_internal = bool(caller_info.get('is_internal'))
+        # Staff who may read any client and named exactly one in the question:
+        # fleet calls that leave client_uid out get it, rather than reading
+        # 3D Services' own account and presenting that as the client's.
+        named_client = (_named_client(user_message)
+                        if is_internal and caller_info.get('all_clients') else None)
+        # Company-wide figures and client lookup: offered only to staff who
+        # may read every client (the data API refuses anyone else anyway).
+        all_clients = bool(is_internal and caller_info.get('all_clients'))
+        turn_tools = _tools_for(all_clients, is_internal)
+
+        # ── agent version ────────────────────────────────────────────
+        # v2 can be picked per request so the eval harness can score both
+        # versions in one pass, with no restart between them -- but only by
+        # 3D Services reviewers. Anyone else gets the configured version, so
+        # a customer cannot step around the v2 checks by asking for v1.
+        agent_version = os.environ.get("WASWA_AGENT_VERSION", "v1")
+        if data.get("agent_version") and is_internal and caller_info.get('can_review'):
+            agent_version = data.get("agent_version")
+        agent_version = str(agent_version).strip().lower()
+        if agent_version not in ('v1', 'v2'):
+            agent_version = 'v1'
+        _v2 = (agent_version == 'v2')
+
+        # Limits, before anything is recorded or any model is called: how
+        # often this account may ask, and how many model tokens it and the
+        # whole platform may use today (waswa_data_api.allowance).
+        refused = _over_limit(early['allowance'])
+        if refused:
+            return refused
+
+        # Everything else the turn needs before the model, read at the same
+        # time rather than one after another: each is a separate data API
+        # request, and in a row they were most of a turn's wait.
+        def conversation_steps():
+            uid = _resume_or_open_conversation(
+                store, surface, requested_conversation, fresh=start_fresh)
+            # Prior turns BEFORE recording this one, or the new message would
+            # appear twice in what we send the model.
+            past = _stored_history(store, uid)
+            _record_turn(store, uid, 'user', user_message)
+            return uid, past
+
+        setup = _in_parallel(
+            context=lambda: _fetch_context(store, surface),
+            conversation=conversation_steps,
+            prompt=lambda: _active_prompt(store),
+            matched=lambda: store.match_answers(user_message))
+        context = setup['context'][0]
+        conversation_uid, history = setup['conversation'][0] or (None, [])
+        if setup['conversation'][1] is not None:
+            raise setup['conversation'][1]
 
         # Pricing never reaches a model.
         if _is_pricing_enquiry(user_message, audience):
@@ -901,7 +1253,7 @@ def AssistantChat():
                 "",
             )
 
-        prompt_body, prompt_version = _active_prompt(store)
+        prompt_body, prompt_version = setup['prompt'][0]
 
         # What the fleet tools may read is no longer decided here. The data
         # API builds that scope from the token's account on every tool call,
@@ -911,22 +1263,53 @@ def AssistantChat():
         # offered as a tool: a correction exists because the model got this
         # wrong once, so it is not left to the model to remember to look.
         verified, verified_note = [], None
-        try:
-            matched = store.match_answers(user_message)
-            verified = matched.get('verified') or []
-            verified_note = matched.get('rendered')
-        except DataApiError as error:
+        matched, error = setup['matched']
+        if error is None:
+            verified = (matched or {}).get('verified') or []
+            verified_note = (matched or {}).get('rendered')
+        else:
             # A lookup failure costs the verified answer, never the reply.
             _log('verified-answer lookup failed (conversation=%s): %s',
                  conversation_uid, error)
 
-        messages = [{"role": "system", "content": prompt_body}]
+        # The instructions that never change go straight after the stored
+        # prompt, before anything about this account: the provider caches the
+        # longest unchanged beginning of a request, so this keeps the shared
+        # part shared across every account (see _STANDING_INSTRUCTIONS).
+        messages = [{"role": "system", "content": prompt_body},
+                    {"role": "system",
+                     "content": _standing_instructions(prompt_version)}]
         messages.append({"role": "system", "content": context['rendered']})
         zero_note = context['zero_state_note']
         if zero_note:
             messages.append({"role": "system", "content": zero_note})
         if verified and verified_note:
             messages.append({"role": "system", "content": verified_note})
+        if all_clients:
+            # Said once here instead of in all nine fleet tools.
+            messages.append({"role": "system", "content": (
+                "This is 3D Services staff with access to every client. The "
+                "fleet tools read 3D Services' own account unless you pass "
+                "client_uid. When the question is about a client, pass that "
+                "client's id exactly as written in the question; if only a "
+                "name is given, get the id with client_find first. Never "
+                "present 3D Services' own account as a client's. Clients' "
+                "drivers, which vehicle each driver is on, driver permits, and "
+                "fuel refills, losses and reviews ARE recorded on the "
+                "platform: answer those from driver_fuel_overview, "
+                "driver_assignments, fuel_refills or driver_fuel_alerts, "
+                "never from the documents.")})
+        if not is_internal:
+            # Asked about their drivers or fuel, customers were told the
+            # platform does not hold it. It does, for their own account.
+            messages.append({"role": "system", "content": (
+                "This account's drivers (who drives which vehicle, status, "
+                "permits) and fuel refills (litres, cost, stations, flagged "
+                "refills, reviews, fuel losses) ARE recorded in OLIWA. Answer "
+                "those questions from driver_fuel_overview, "
+                "driver_assignments, fuel_refills or driver_fuel_alerts, "
+                "giving only what they return; if they find nothing, say "
+                "nothing is recorded yet.")})
         if audience != 'staff':
             messages.append({"role": "system", "content": (
                 "This person is a customer, not 3D Services staff. Do not add "
@@ -934,60 +1317,6 @@ def AssistantChat():
                 "system. Answer in plain words from what you were given; if "
                 "nothing you were given covers it, say so and offer who can "
                 "help.")})
-        # Why "why is a vehicle offline?" used to get a textbook answer: there
-        # was no tool to look the vehicle up, so the model had nothing to be
-        # specific about. Now there is, and being specific is the instruction.
-        messages.append({"role": "system", "content": (
-            "You can look up this account's own vehicles. When someone asks "
-            "about a vehicle, a unit or a trip, call unit_find first and work "
-            "from what it returns; never answer such a question from general "
-            "knowledge while a tool could answer it from their actual data. "
-            "If unit_find returns more than one match, or the person named no "
-            "vehicle at all, ASK WHICH ONE and stop there — do not guess, and "
-            "do not answer generically instead of asking. State the figures "
-            "the tools return, including when a unit last reported and how "
-            "long ago; if a tool says it could not read something, say that "
-            "rather than filling the gap.")})
-
-        # 2,679 knowledge chunks sat unread because nothing told the model
-        # they existed. The vehicle instruction above had a counterpart for
-        # documents only in spirit; now it has one in the prompt.
-        messages.append({"role": "system", "content": (
-            "You also have the approved NAVAS and OLIWA documents, through "
-            "knowledge_search. For anything about how the platform works, what "
-            "a term means, a policy, a procedure, a product, billing, tokens, "
-            "support or who to contact, search them FIRST and answer from what "
-            "comes back. Do not answer such a question from general knowledge "
-            "about telematics: a plausible answer that is not what NAVAS "
-            "actually does is worse for the customer than no answer. If the "
-            "search returns nothing, say you could not find it and offer to "
-            "put them in touch with someone who can help.")})
-
-        # "My drivers waste a lot of fuel" is a sales conversation: there are
-        # products for exactly that. Waswa answered "I couldn't find a fuel
-        # telematics product" and offered a technician, because nothing told
-        # it recommending was its job. Equally, a customer who finds it too
-        # costly should leave with a cheaper way to keep using the service,
-        # not with nothing. Neither may involve a price.
-        messages.append({"role": "system", "content": (
-            "Help people get the right amount of NAVAS for their needs. "
-            "UPSELL: when someone describes a problem or goal a product could "
-            "solve -- fuel loss, driver behaviour, theft, idle or misused "
-            "vehicles, compliance, maintenance -- call product_search with "
-            "their own words and recommend at most two products whose "
-            "description fits, saying what each does about their problem and, "
-            "where the account context shows it, why it suits their fleet. "
-            "DOWNSELL: when someone says it costs too much or wants to spend "
-            "less, help them keep the service for less: look up, with "
-            "app_guide_search and knowledge_search, the ways the app offers -- "
-            "pausing tracking on vehicles that are not in use, turning "
-            "auto-renew off, listing idle vehicles on VEBA so they earn -- and "
-            "suggest the ones that fit what they told you. In both cases: only "
-            "recommend what a tool returned, never invent a product or a "
-            "feature, never quote or compare prices (offer sales for those), "
-            "and do not push -- one clear suggestion with the reason beats a "
-            "list.")})
-
         # Asked from the app, "how do I create a geofence?" was answered from
         # the CMS manual or not at all. The app now has its own guide, kept in
         # step with the app (waswa_app_guide); this says to use it first and
@@ -1002,12 +1331,48 @@ def AssistantChat():
                 "does not cover that. Never give steps from another "
                 "application, such as the NAVAS CMS, as if they were steps "
                 "in the app; if only the CMS can do it, say that plainly.")})
+        # Asked "how do I create a geofence here?" from the web console, Waswa
+        # gave the mobile app's steps ("tap the menu ☰ ... tap New at the
+        # bottom right") as the console's. The console now has its own guide
+        # (oliwa-web), and app_guide_search reads it for this surface.
+        if surface == 'oliwa_console':
+            messages.append({"role": "system", "content": (
+                "This person is using the OLIWA web console in a browser, not "
+                "the mobile app. For any question about how to do something "
+                "in the console -- a page, a button, a setting, where to find "
+                "something -- call app_guide_search FIRST: it searches the "
+                "web console guide, and you give the steps it returns, in "
+                "order, with the console's own labels. If it finds nothing, "
+                "say the web console guide does not cover that. Never give "
+                "steps from the mobile app (tap, bottom bar, the ☰ menu) or "
+                "from the NAVAS CMS as if they were the web console's.")})
+        # Customers quote what their screen shows. The web console once showed
+        # a hardcoded "Waswa triage" panel ("Recommend mint 5,000 tokens",
+        # "VEBA Boda leakage signal"), and Waswa explained it as real advice:
+        # possible fuel theft, buy tokens. Waswa sees none of the screen.
+        if not is_internal:
+            messages.append({"role": "system", "content": (
+                "You cannot see the person's screen. When they quote a panel, "
+                "card, recommendation, alert or figure from it, do not explain "
+                "it as fact or as your own advice. Check it against their "
+                "account with your tools and say what their data shows; if "
+                "you cannot confirm it, say you cannot see it and that it may "
+                "be sample or outdated content.")})
 
         # "I have data and training up to October 2023" was a real answer to a
         # real customer. Waswa is a NAVAS assistant, not a chatbot discussing
         # its own construction.
+        # The client may have renamed its assistant (branding.py, in the
+        # account context). The stored prompt still says "Waswa", so the
+        # name is restated here, after it, and wins.
+        name = _assistant_name(context)
+        if name != 'Waswa':
+            messages.append({"role": "system", "content": (
+                f"In this account your name is {name}. Always call yourself "
+                f"{name}, never Waswa; where any instruction says Waswa, it "
+                f"means you, {name}.")})
         messages.append({"role": "system", "content": (
-            "You are Waswa, the assistant for the NAVAS platform and the OLIWA "
+            f"You are {name}, the assistant for the NAVAS platform and the OLIWA "
             "apps. Never mention your training data, a knowledge cut-off date, "
             "any model name, or who built you; you have no useful knowledge of "
             "those and they are not what was asked. When you do not know "
@@ -1016,27 +1381,19 @@ def AssistantChat():
         # A tool that reports unavailable: true has told us it could not look.
         # Waswa used to turn that into "you have no vehicles", which is the one
         # answer a customer cannot check and must never be guessed.
-        messages.append({"role": "system", "content": (
-            "If a tool result contains \"unavailable\": true, the system could "
-            "not read that data. Say you cannot check it right now. Never "
-            "convert it into a count, a zero, or \"you have none\" — a figure "
-            "you did not read is worse than admitting the outage.")})
 
         # unit_trips takes a date range; fleet_activity takes a number of
         # days. Asked about "last week" they can return different counts for
         # the same vehicle, both correct for their own window. Every tool result
         # carries from/to, so the only way to contradict yourself here is to
         # quote a figure without the window it came from.
-        messages.append({"role": "system", "content": (
-            "Trip counts, distances and fleet totals are always FOR A DATE "
-            "RANGE, and every tool result carries the from/to it used. Say the "
-            "range whenever you give such a figure — \"16 trips between 25 Sep "
-            "and 2 Oct\", not \"16 trips last week\". If two results cover "
-            "different ranges, do not reconcile them by picking one: say what "
-            "each covers.")})
 
         if module and surface in _SCREEN_SURFACES:
-            who, app = _SCREEN_SURFACES[surface]
+            _, app = _SCREEN_SURFACES[surface]
+            # Who is asking comes from the account, never from the surface
+            # name the app sent: a customer posting surface "cms" is still a
+            # customer.
+            who = 'staff member' if is_internal else 'customer'
             # The earlier wording of this ("you do not see what is on their
             # screen ... say so") was being used as a reason to decline
             # questions about their own vehicles, which is the opposite of the
@@ -1086,17 +1443,43 @@ def AssistantChat():
         # asking the model to call a tool is a request that can be declined
         # somewhere between here and the provider; reading the data first is
         # not. Tools remain available for everything past the first lookup.
+        prefetched = False
         if must_look_up:
             fleet_notes, fleet_evidence = _prefetch_fleet(
-                user_message, store)
+                user_message, store, client_uid=named_client)
             for note in fleet_notes:
                 messages.append({"role": "system", "content": note})
             evidence.extend(fleet_evidence)
+            # The data is already in front of the model. Forcing a tool call
+            # on top of it only made the model fetch the same thing again and
+            # spend a second model call answering. Forcing stays whenever what
+            # was read may not be the account the question is about:
+            #   - staff who may read every client but named none: it read 3D
+            #     Services' own account;
+            #   - anyone else who named an account id: it read THEIR account,
+            #     and only the forced call (whose result says the id was
+            #     ignored) stopped the model presenting their own vehicles as
+            #     the other account's -- measured, acceptance S2/S8.
+            # (A plate found across every client is the right account too.)
+            staff_without_client = (all_clients and not named_client and not any(
+                ref.endswith('all clients)') for _, ref, _ in fleet_evidence))
+            names_other_account = (not all_clients
+                                   and _named_client(user_message) is not None)
+            prefetched = (not staff_without_client and not names_other_account
+                          and any(ref.endswith(('prefetched)', 'all clients)'))
+                                  for _, ref, _ in fleet_evidence))
 
         for _round in range(_MAX_TOOL_ROUNDS):
-            forced = (_round == 0 and must_look_up) or force_next
+            if _round and deadline - time.monotonic() < _ROUND_RESERVE:
+                # Out of time for another lookup: answer from what was found.
+                _log('turn time budget nearly spent after %s round(s); '
+                     'answering now (conversation=%s)', _round, conversation_uid)
+                break
+            forced = (_round == 0 and must_look_up and not prefetched) or force_next
             force_next = False
-            outcome = _call_model(messages, force_tools=forced)
+            outcome = _call_model(messages, force_tools=forced, deadline=deadline,
+                                  tools=turn_tools)
+            usage.add(outcome)
             if outcome['status'] != 'ok':
                 # The conversation is open and the user turn is recorded by
                 # now. Without its uid the caller cannot continue or close it,
@@ -1140,6 +1523,13 @@ def AssistantChat():
                 try:
                     arguments = json.loads(function.get('arguments') or '{}')
                 except ValueError:
+                    arguments = None
+                # Arguments that are not a JSON object (cut off at the length
+                # limit, or a bare list/string) are sent back to the model as
+                # an error to retry, never run as an empty call -- a different
+                # call from the one it meant -- and never crash the turn.
+                bad_arguments = not isinstance(arguments, dict)
+                if bad_arguments:
                     arguments = {}
 
                 # The data API runs the tool for the token's account: fleet
@@ -1148,6 +1538,15 @@ def AssistantChat():
                 # The model may name a unit; only the server decides whose
                 # fleet it is allowed to look in.
                 try:
+                    if bad_arguments:
+                        raise DataApiError(400, 'arguments were not a JSON object')
+                    if (named_client and tool_name in waswa_fleet._DISPATCH
+                            and not arguments.get('client_uid')):
+                        arguments['client_uid'] = named_client
+                    # Which app's guide: the one the question was asked
+                    # from, decided here -- whatever the model passed.
+                    if tool_name == 'app_guide_search':
+                        arguments['app'] = _guide_for(surface)
                     ran = store.tool(tool_name, arguments)
                     owner, result = ran.get('owner'), ran.get('result')
                     if tool_name in ('knowledge_search', 'app_guide_search'):
@@ -1160,8 +1559,12 @@ def AssistantChat():
                 except DataApiError as error:
                     _log('tool %s failed in the data API: %s', tool_name, error)
                     owner = None
-                    result = {'error': f'{tool_name} could not be run just now',
-                              'unavailable': True}
+                    result = ({'error': f'{tool_name} was not run: its arguments '
+                                        'were not a valid JSON object. Call it '
+                                        'again with valid arguments.'}
+                              if bad_arguments else
+                              {'error': f'{tool_name} could not be run just now',
+                               'unavailable': True})
                 if owner == 'fleet':
                     # The account's own telemetry — the most authoritative
                     # thing Waswa can cite, and measured rather than written.
@@ -1169,6 +1572,9 @@ def AssistantChat():
                     kind = 'fleet'
                 elif owner == 'products':
                     authority = 1          # PPMM tables are level 1 by definition
+                    kind = 'tool'
+                elif owner == 'platform':
+                    authority = 1          # counted from the live tables
                     kind = 'tool'
                 elif owner is None:
                     authority = None       # nothing was read
@@ -1196,7 +1602,7 @@ def AssistantChat():
                     'role': 'tool',
                     'tool_call_id': call.get('id'),
                     'name': tool_name,
-                    'content': json.dumps(result, default=str, ensure_ascii=False),
+                    'content': _for_model(result),
                 })
 
         if not answered:
@@ -1204,7 +1610,9 @@ def AssistantChat():
             # in `messages`; make the model answer from it instead of failing.
             _log('tool budget (%s rounds) exhausted; forcing a final answer '
                  '(conversation=%s)', _MAX_TOOL_ROUNDS, conversation_uid)
-            outcome = _call_model(messages, allow_tools=False)
+            outcome = _call_model(messages, allow_tools=False, deadline=deadline,
+                                  tools=turn_tools)
+            usage.add(outcome)
             if outcome['status'] != 'ok':
                 return reply("error", outcome['code'], outcome['message'],
                              {"conversation_uid": conversation_uid})
@@ -1248,7 +1656,9 @@ def AssistantChat():
                     'content': 'This draft was rejected before it reached the '
                                'user. Fix every point and answer again:\n'
                                + '\n'.join('- ' + v for v in _v2_unresolved)})
-                repaired = _call_model(messages, allow_tools=False)
+                repaired = _call_model(messages, allow_tools=False,
+                                       deadline=deadline, tools=turn_tools)
+                usage.add(repaired)
                 if repaired['status'] == 'ok':
                     candidate = (repaired['message'].get('content') or '').strip()
                     if candidate:
@@ -1262,9 +1672,10 @@ def AssistantChat():
         message_uid = _record_turn(
             store, conversation_uid, 'assistant', text,
             router_tier=3, model=OPENROUTER_MODEL,
-            prompt_version=prompt_version, latency_ms=latency_ms)
-
-        _record_evidence(store, message_uid, evidence)
+            prompt_version=prompt_version, latency_ms=latency_ms,
+            prompt_tokens=usage.prompt, completion_tokens=usage.completion,
+            # Saved with the answer: one request instead of two.
+            evidence=[list(item) for item in evidence])
 
         return reply("success", 200, "OK", {
             "reply": text,
@@ -1305,3 +1716,4 @@ def AssistantChat():
         # a driver message such as "server closed the connection".
         return reply("error", 500,
                      "Waswa could not answer just now. Please try again.", "")
+

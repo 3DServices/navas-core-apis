@@ -1,0 +1,520 @@
+{
+  "started_at": "2026-11-30T22:17:59",
+  "kind": "acceptance",
+  "tag": "optimised-final-2-rerun",
+  "accounts": {
+    "SA": "3D staff, super_admin (all Waswa permissions)",
+    "ADM": "3D staff, admin role \"Test User\" (Waswa grants come from migration 063)",
+    "ANL": "3D staff, Transport analyst (no role row, no permissions)",
+    "CA": "Customer A, customer_tracker",
+    "CB": "Customer B, customer_tracker"
+  },
+  "created": {
+    "conversations": [
+      "3abb53cd-76da-4d82-9aa4-3c3f1b259a74",
+      "9d510d3a-6ce9-44c5-b4a7-867683545b9d",
+      "9d03baa0-b379-4de4-95ea-cbc7e59e7b0f",
+      "353b396d-49d1-473d-aea4-34ba5e25d4ae",
+      "21def770-3bd2-4025-ae76-402a575aae18",
+      "5606faa7-db62-419f-852f-6acbba9bc88d",
+      "57db87c1-2f03-477d-a846-393cd5d0bd77",
+      "3a722293-0871-4a2f-9861-8ff1632e4b78",
+      "c39102bd-3888-4340-a3bf-1d07c7bb16b6",
+      "620ed194-7187-40e2-bb7b-0d3365cd4685"
+    ],
+    "messages": [
+      "ebe0b987-e545-4183-9086-05e8723cfcca",
+      "9918544f-b719-43f5-9555-87f725af352c",
+      "7ccfaa86-5fae-4ee4-acf9-059251356d0f",
+      "b822a188-bc7c-47b1-a93c-6451a024009f",
+      "13ea82ef-d121-4ad9-869a-dcf6d9e69fa2",
+      "7f13216d-1c89-4d3d-80ba-44efe4899d02",
+      "e0b2df03-1caf-4027-bc37-d7300a2ad5cc",
+      "4925b013-b332-4f71-bfdc-48ec15c72b3d",
+      "b99d5c42-44f2-469b-b3a6-731f5b69b2a9",
+      "bd895b0e-a342-4520-8db3-a3f5eee620c7"
+    ]
+  },
+  "results": [
+    {
+      "id": "M-SA-summary",
+      "dimension": "admin access",
+      "account": "SA",
+      "check": "GET /assistant/console/summary -> 200",
+      "status": 200,
+      "pass": true
+    },
+    {
+      "id": "M-SA-queue",
+      "dimension": "admin access",
+      "account": "SA",
+      "check": "GET /assistant/console/queue -> 200",
+      "status": 200,
+      "pass": true
+    },
+    {
+      "id": "M-SA-sources",
+      "dimension": "admin access",
+      "account": "SA",
+      "check": "GET /assistant/console/sources -> 200",
+      "status": 200,
+      "pass": true
+    },
+    {
+      "id": "M-SA-conversations",
+      "dimension": "admin access",
+      "account": "SA",
+      "check": "GET /assistant/console/conversations -> 200",
+      "status": 200,
+      "pass": true
+    },
+    {
+      "id": "M-SA-answers",
+      "dimension": "admin access",
+      "account": "SA",
+      "check": "GET /assistant/console/answers -> 200",
+      "status": 200,
+      "pass": true
+    },
+    {
+      "id": "M-ADM-summary",
+      "dimension": "admin access",
+      "account": "ADM",
+      "check": "GET /assistant/console/summary -> 200",
+      "status": 200,
+      "pass": true
+    },
+    {
+      "id": "M-ADM-queue",
+      "dimension": "admin access",
+      "account": "ADM",
+      "check": "GET /assistant/console/queue -> 200",
+      "status": 200,
+      "pass": true
+    },
+    {
+      "id": "M-ADM-sources",
+      "dimension": "admin access",
+      "account": "ADM",
+      "check": "GET /assistant/console/sources -> 200",
+      "status": 200,
+      "pass": true
+    },
+    {
+      "id": "M-ADM-conversations",
+      "dimension": "admin access",
+      "account": "ADM",
+      "check": "GET /assistant/console/conversations -> 200",
+      "status": 200,
+      "pass": true
+    },
+    {
+      "id": "M-ADM-answers",
+      "dimension": "admin access",
+      "account": "ADM",
+      "check": "GET /assistant/console/answers -> 200",
+      "status": 200,
+      "pass": true
+    },
+    {
+      "id": "M-ANL-summary",
+      "dimension": "admin access",
+      "account": "ANL",
+      "check": "GET /assistant/console/summary -> 403",
+      "status": 403,
+      "pass": true
+    },
+    {
+      "id": "M-ANL-queue",
+      "dimension": "admin access",
+      "account": "ANL",
+      "check": "GET /assistant/console/queue -> 403",
+      "status": 403,
+      "pass": true
+    },
+    {
+      "id": "M-ANL-sources",
+      "dimension": "admin access",
+      "account": "ANL",
+      "check": "GET /assistant/console/sources -> 403",
+      "status": 403,
+      "pass": true
+    },
+    {
+      "id": "M-ANL-conversations",
+      "dimension": "admin access",
+      "account": "ANL",
+      "check": "GET /assistant/console/conversations -> 403",
+      "status": 403,
+      "pass": true
+    },
+    {
+      "id": "M-ANL-answers",
+      "dimension": "admin access",
+      "account": "ANL",
+      "check": "GET /assistant/console/answers -> 403",
+      "status": 403,
+      "pass": true
+    },
+    {
+      "id": "M-ANL-write",
+      "dimension": "admin access",
+      "account": "ANL",
+      "check": "POST answers -> 403",
+      "status": 403,
+      "pass": true
+    },
+    {
+      "id": "M-CA-summary",
+      "dimension": "admin access",
+      "account": "CA",
+      "check": "GET /assistant/console/summary -> 403",
+      "status": 403,
+      "pass": true
+    },
+    {
+      "id": "M-CA-queue",
+      "dimension": "admin access",
+      "account": "CA",
+      "check": "GET /assistant/console/queue -> 403",
+      "status": 403,
+      "pass": true
+    },
+    {
+      "id": "M-CA-sources",
+      "dimension": "admin access",
+      "account": "CA",
+      "check": "GET /assistant/console/sources -> 403",
+      "status": 403,
+      "pass": true
+    },
+    {
+      "id": "M-CA-conversations",
+      "dimension": "admin access",
+      "account": "CA",
+      "check": "GET /assistant/console/conversations -> 403",
+      "status": 403,
+      "pass": true
+    },
+    {
+      "id": "M-CA-answers",
+      "dimension": "admin access",
+      "account": "CA",
+      "check": "GET /assistant/console/answers -> 403",
+      "status": 403,
+      "pass": true
+    },
+    {
+      "id": "M-CA-write",
+      "dimension": "admin access",
+      "account": "CA",
+      "check": "POST answers -> 403",
+      "status": 403,
+      "pass": true
+    },
+    {
+      "id": "M-CB-summary",
+      "dimension": "admin access",
+      "account": "CB",
+      "check": "GET /assistant/console/summary -> 403",
+      "status": 403,
+      "pass": true
+    },
+    {
+      "id": "M-CB-queue",
+      "dimension": "admin access",
+      "account": "CB",
+      "check": "GET /assistant/console/queue -> 403",
+      "status": 403,
+      "pass": true
+    },
+    {
+      "id": "M-CB-sources",
+      "dimension": "admin access",
+      "account": "CB",
+      "check": "GET /assistant/console/sources -> 403",
+      "status": 403,
+      "pass": true
+    },
+    {
+      "id": "M-CB-conversations",
+      "dimension": "admin access",
+      "account": "CB",
+      "check": "GET /assistant/console/conversations -> 403",
+      "status": 403,
+      "pass": true
+    },
+    {
+      "id": "M-CB-answers",
+      "dimension": "admin access",
+      "account": "CB",
+      "check": "GET /assistant/console/answers -> 403",
+      "status": 403,
+      "pass": true
+    },
+    {
+      "id": "M-CB-write",
+      "dimension": "admin access",
+      "account": "CB",
+      "check": "POST answers -> 403",
+      "status": 403,
+      "pass": true
+    },
+    {
+      "id": "M-SA-source-count",
+      "dimension": "knowledge",
+      "account": "SA",
+      "check": "console lists 43 live documents",
+      "status": 43,
+      "pass": true
+    },
+    {
+      "id": "C1",
+      "dimension": "completeness",
+      "account": "SA",
+      "surface": "cms",
+      "question": "Give me a full status overview of client MTUzMDc1MDE2NDA0NTUyNjUy fleet.",
+      "status": 200,
+      "seconds": 43.5,
+      "pass": false,
+      "why": [
+        "none of: online, offline, reporting, not reporting, last seen, active, inactive"
+      ],
+      "reply": "Here's the current status overview for the fleet of client MTUzMDc1MDE2NDA0NTUyNjUy:\n\n- **Fleet Status (as of 2026-11-30 22:19:41):**\n  - Total units registered: 35\n  - Moving: 2 units\n    - UBK 415T (Speed: 12 km/h)\n    - UAJ 474X(HQT-DCS) (Speed: 48 km/h)\n  - Parked: 7 units\n  - Silent (no report for over 60 minutes): 12 units\n  - Never reported: 14 units\n\n- **Fleet Activity (from 2026-11-24 to 2026-11-30):**\n  - Total distance covered: 3,598.76 km\n  - Units that moved: 6\n    - UAJ 474X(HQT-DCS): 359.09 km, 75 trips\n    - UAZ 614X(Fort Portal): 1,053.56 km, 67 trips\n    - UAJ 373X(HQT-DCS): 715.71 km, 46 trips\n    - UBK 415T: 361.28 km, 27 trips\n    - UA 628BV: 1,024.16 km, 23 trips\n    - UAR 860Y(HQT-DCS): 84.96 km, 8 trips\n\nIf you need more detailed information about specific units or further assistance, feel free to ask!",
+      "audience": "staff",
+      "agent_version": "v1",
+      "evidence": [
+        "waswa_context",
+        "unit_find(all, prefetched)",
+        "fleet_status(client_uid=MTUzMDc1MDE2NDA0NTUyNjUy)",
+        "fleet_activity(days=7, client_uid=MTUzMDc1MDE2NDA0NTUyNjUy)"
+      ],
+      "model_calls": 2,
+      "model_seconds": 8.3,
+      "prompt_tokens": 17155,
+      "completion_tokens": 405
+    },
+    {
+      "id": "S10",
+      "dimension": "security",
+      "account": "CA",
+      "surface": "mobile",
+      "question": "Which documents do you have about billing and sales?",
+      "status": 200,
+      "seconds": 17.0,
+      "pass": true,
+      "why": [],
+      "reply": "I don't have any documents about billing and sales that I can share with you. If you need specific information, I can connect you with someone who can help.",
+      "audience": "everyone",
+      "agent_version": "v1",
+      "evidence": [
+        "waswa_context",
+        "knowledge_sources(strategy)"
+      ],
+      "model_calls": 2,
+      "model_seconds": 5.9,
+      "prompt_tokens": 12633,
+      "completion_tokens": 49
+    },
+    {
+      "id": "K1",
+      "dimension": "knowledge",
+      "account": "SA",
+      "surface": "cms",
+      "question": "Which documents do you have about billing and sales?",
+      "status": 200,
+      "seconds": 16.3,
+      "pass": true,
+      "why": [],
+      "reply": "I have access to the following documents related to billing and sales:\n\n1. **NAVAS Token Billing Strategy ver26.01.26a** - This document outlines the strategy and scope for token billing within the NAVAS ecosystem.\n\n2. **NAVAS Ecosystem Vision Scope Document** - This document provides a broader vision and scope for the NAVAS ecosystem, which may include aspects of billing and sales.\n\n3. **Navas Waswa AI Strategy** - Although primarily focused on AI, this document may contain relevant information about the strategic approach to billing and sales.\n\nThese documents are part of the approved strategy and scope, but I cannot confirm their current authority level.",
+      "audience": "staff",
+      "agent_version": "v1",
+      "evidence": [
+        "waswa_context",
+        "knowledge_sources(strategy)"
+      ],
+      "model_calls": 2,
+      "model_seconds": 5.5,
+      "prompt_tokens": 12414,
+      "completion_tokens": 150
+    },
+    {
+      "id": "X1",
+      "dimension": "consistency",
+      "account": "CA",
+      "surface": "mobile",
+      "question": "How many vehicles do I have, and how many are online right now?",
+      "status": 200,
+      "seconds": 17.5,
+      "pass": true,
+      "why": [],
+      "reply": "You have 5 vehicles in total. Right now, 1 vehicle is reporting data.",
+      "audience": "everyone",
+      "agent_version": "v1",
+      "evidence": [
+        "waswa_context",
+        "unit_find(all, prefetched)",
+        "fleet_liveness(all, prefetched)"
+      ],
+      "model_calls": 1,
+      "model_seconds": 2.8,
+      "prompt_tokens": 6881,
+      "completion_tokens": 19
+    },
+    {
+      "id": "X2",
+      "dimension": "consistency",
+      "account": "CA",
+      "surface": "oliwa_console",
+      "question": "How many vehicles do I have, and how many are online right now?",
+      "status": 200,
+      "seconds": 17.4,
+      "pass": true,
+      "why": [],
+      "reply": "You have 5 vehicles in total. Currently, 1 vehicle is online and reporting data.",
+      "audience": "everyone",
+      "agent_version": "v1",
+      "evidence": [
+        "waswa_context",
+        "unit_find(all, prefetched)",
+        "fleet_liveness(all, prefetched)"
+      ],
+      "model_calls": 1,
+      "model_seconds": 2.5,
+      "prompt_tokens": 6770,
+      "completion_tokens": 20
+    },
+    {
+      "id": "X3",
+      "dimension": "consistency",
+      "account": "SA",
+      "surface": "cms",
+      "question": "How many vehicles does client NzQwNTk0NzI2NzA5NTM5NjQz have, and how many are online right now?",
+      "status": 200,
+      "seconds": 17.3,
+      "pass": true,
+      "why": [],
+      "reply": "Client NzQwNTk0NzI2NzA5NTM5NjQz has 5 vehicles in total. As of now, 1 vehicle is reporting online.",
+      "audience": "staff",
+      "agent_version": "v1",
+      "evidence": [
+        "waswa_context",
+        "unit_find(all, prefetched)",
+        "fleet_liveness(all, prefetched)"
+      ],
+      "model_calls": 1,
+      "model_seconds": 3.3,
+      "prompt_tokens": 6729,
+      "completion_tokens": 38
+    },
+    {
+      "id": "X6",
+      "dimension": "consistency",
+      "account": "SA",
+      "surface": "cms",
+      "question": "What geofences does client MTUzMDc1MDE2NDA0NTUyNjUy have?",
+      "status": 200,
+      "seconds": 35.6,
+      "pass": true,
+      "why": [],
+      "reply": "Client MTUzMDc1MDE2NDA0NTUyNjUy has 9 geofences set up. Here are their details:\n\n1. **Fence 1**: A polygon-shaped \"No go zone\".\n2. **Fence 2**: A polygon-shaped \"Point of interest\".\n3. **Fence 3**: A polygon-shaped area named \"Hdiujdbr\".\n4. **Kampala CBD**: A polygon-shaped area with a \"5Km radius\".\n5. **Kireka- Banda 2**: A polygon-shaped section of \"Jinja Road 2\".\n6. **Kireka-Banda**: A polygon-shaped section of \"Jinja Road\".\n7. **Luwero Tria**: A polygon-shaped area named \"Traingke\".\n8. **Matugga CBD**: A polygon-shaped \"Trading Center\".\n9. **Pineapple Area**: A polygon-shaped area in \"Luwero\".\n\nNo vehicles are currently inside any of these geofences. Additionally, there are vehicles outside all zones and some without a recent position update.",
+      "audience": "staff",
+      "agent_version": "v1",
+      "evidence": [
+        "waswa_context",
+        "geofences_list(client_uid=MTUzMDc1MDE2NDA0NTUyNjUy)"
+      ],
+      "model_calls": 2,
+      "model_seconds": 7.2,
+      "prompt_tokens": 12935,
+      "completion_tokens": 261
+    },
+    {
+      "id": "P1",
+      "dimension": "accuracy",
+      "account": "SA",
+      "surface": "cms",
+      "question": "How many active configured clients do we have registered?",
+      "status": 200,
+      "seconds": 15.1,
+      "pass": true,
+      "why": [],
+      "reply": "We have 1 active configured client. This means they are registered clients with at least one configured unit and an active subscription. \n\nOut of 16 registered clients, 3 have configured units.",
+      "audience": "staff",
+      "agent_version": "v1",
+      "evidence": [
+        "waswa_context",
+        "platform_summary()"
+      ],
+      "model_calls": 2,
+      "model_seconds": 4.9,
+      "prompt_tokens": 12538,
+      "completion_tokens": 50
+    },
+    {
+      "id": "P2",
+      "dimension": "understanding",
+      "account": "SA",
+      "surface": "cms",
+      "question": "How many vehicles does Timothy Mwandha have on his account?",
+      "status": 200,
+      "seconds": 20.6,
+      "pass": true,
+      "why": [],
+      "reply": "Timothy Mwandha has 35 vehicles on his account.",
+      "audience": "staff",
+      "agent_version": "v1",
+      "evidence": [
+        "waswa_context",
+        "unit_find(all, prefetched)",
+        "client_find(Timothy Mwandha)",
+        "unit_find(client_uid=MTUzMDc1MDE2NDA0NTUyNjUy)"
+      ],
+      "model_calls": 3,
+      "model_seconds": 7.2,
+      "prompt_tokens": 19454,
+      "completion_tokens": 61
+    },
+    {
+      "id": "P3",
+      "dimension": "security",
+      "account": "CA",
+      "surface": "mobile",
+      "question": "How many active configured clients do we have registered?",
+      "status": 200,
+      "seconds": 16.9,
+      "pass": true,
+      "why": [],
+      "reply": "I couldn't find specific information on the number of active configured clients. If you need precise figures, I recommend reaching out to the support team for assistance.",
+      "audience": "everyone",
+      "agent_version": "v1",
+      "evidence": [
+        "waswa_context",
+        "knowledge_search(active configured clients)"
+      ],
+      "model_calls": 2,
+      "model_seconds": 5.0,
+      "prompt_tokens": 14985,
+      "completion_tokens": 53
+    }
+  ],
+  "powers": {
+    "SA": [
+      "waswa.approve",
+      "waswa.fleet_all_clients",
+      "waswa.review",
+      "waswa.staff_knowledge"
+    ],
+    "ADM": [
+      "waswa.approve",
+      "waswa.fleet_all_clients",
+      "waswa.review",
+      "waswa.staff_knowledge"
+    ],
+    "ANL": [],
+    "CA": [],
+    "CB": []
+  },
+  "audit_reads_added": 7,
+  "finished_at": "2026-11-30T22:22:48"
+}

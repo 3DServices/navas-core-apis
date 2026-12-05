@@ -32,6 +32,7 @@ import time
 import os
 from .globals import CheckHardware2
 from . import location_store
+from . import overspeed
 from . import io_events_store
 from . import stops
 from . import geofence_report
@@ -1814,7 +1815,10 @@ def get_reports(reports_owner):
 
             with dbconnect:
                 with dbconnect.cursor() as cursor:
-                    cursor.execute("SELECT * FROM dll_reports_downloadable_files WHERE report_caller=%s ORDER BY id DESC", (str(reports_owner),))
+                    cursor.execute(
+                        "SELECT request_uid, file_path, request_status, request_datestamp, "
+                        "report_type, report_params FROM dll_reports_downloadable_files "
+                        "WHERE report_caller=%s ORDER BY id DESC", (str(reports_owner),))
 
                     if(cursor.rowcount >= 1):
 
@@ -1823,11 +1827,14 @@ def get_reports(reports_owner):
 
                         for TripFile in data_adapter:
                             Single_Trip_Report = {
-                                "file_link": TripFile[2],
-                                "file_progress": TripFile[4],
-                                "file_request_uid": TripFile[1],
-                                "file_datestamp": TripFile[5],
-                                "report_type": str(TripFile[6]).upper()
+                                "file_link": TripFile[1],
+                                "file_progress": TripFile[2],
+                                "file_request_uid": TripFile[0],
+                                "file_datestamp": TripFile[3],
+                                "report_type": str(TripFile[4]).upper(),
+                                # The settings it was made with (migration 066),
+                                # or None for reports logged before then.
+                                "report_params": TripFile[5],
                             }
                             Found_Trips_Data.append(Single_Trip_Report)
 
@@ -1943,11 +1950,83 @@ def download_trips_report(access_file):
     
 
 # ── Log a client-side generated report ──────────────────────────────────────
+_REPORT_DATE = re.compile(r'^\d{2}-\d{2}-\d{4}$')
+_REPORT_FORMATS = ('pdf', 'excel', 'summary')
+
+
+def clean_report_params(raw):
+    """(params, error) -- the settings a report was made with, checked, so a
+    re-download can repeat exactly that report (migration 066).
+
+    raw None -> (None, None): an older console that doesn't send them; the
+    row is kept with unknown settings. Anything sent must be well formed, or
+    the log is refused (400) rather than stored half-right.
+    """
+    if raw is None:
+        return None, None
+    if not isinstance(raw, dict):
+        return None, 'params must be an object'
+
+    def ids(value, name, limit=2000):
+        if value is None:
+            return []
+        if (not isinstance(value, list) or len(value) > limit
+                or any(not isinstance(v, str) or not v.strip() or len(v) > 64 for v in value)):
+            raise ValueError(f'{name} must be a list of ids')
+        return [v.strip() for v in value]
+
+    try:
+        out = {
+            'format': str(raw.get('format') or '').lower(),
+            'start_date': str(raw.get('start_date') or ''),
+            'end_date': str(raw.get('end_date') or ''),
+            'report_devices': ids(raw.get('report_devices'), 'report_devices'),
+        }
+        if out['format'] not in _REPORT_FORMATS:
+            raise ValueError('format must be pdf, excel or summary')
+        if not (_REPORT_DATE.match(out['start_date']) and _REPORT_DATE.match(out['end_date'])):
+            raise ValueError('start_date and end_date must be DD-MM-YYYY')
+        if raw.get('report_drivers') is not None:
+            out['report_drivers'] = ids(raw.get('report_drivers'), 'report_drivers')
+        if raw.get('report_state') is not None:
+            state = str(raw.get('report_state'))
+            if len(state) > 20:
+                raise ValueError('report_state is too long')
+            out['report_state'] = state
+        if raw.get('speed_limit') is not None:
+            speed = float(raw.get('speed_limit'))
+            if not 1 <= speed <= 300:
+                raise ValueError('speed_limit must be 1 to 300')
+            out['speed_limit'] = int(speed) if speed == int(speed) else speed
+        summary = raw.get('summary_config')
+        if summary is not None:
+            if not isinstance(summary, dict):
+                raise ValueError('summary_config must be an object')
+            sections = summary.get('sections') or {}
+            if not isinstance(sections, dict):
+                raise ValueError('summary_config.sections must be an object')
+            columns = summary.get('columns') or []
+            if (not isinstance(columns, list) or len(columns) > 200
+                    or any(not isinstance(c, str) or len(c) > 64 for c in columns)):
+                raise ValueError('summary_config.columns must be a list of names')
+            group = summary.get('groupName')
+            out['summary_config'] = {
+                'sections': {k: bool(sections.get(k)) for k in ('cover', 'statistics', 'detail')},
+                'columns': columns,
+                **({'groupName': str(group)[:200]} if group else {}),
+            }
+    except (TypeError, ValueError) as error:
+        return None, str(error)
+    return out, None
+
+
 @data_stream.route("/data-stream/reports/log-download", methods=["POST"])
 def log_client_report():
     """
     Log a client-side generated report (PDF/Excel) so it shows in Previous Reports.
-    Body: { data: { report_caller, report_type, format } }
+    Body: { data: { report_caller, report_type, format, params? } }
+    params: the request as made (clean_report_params), kept so Re-download
+    can repeat it exactly.
     """
     try:
         dbconnect = psycopg2.connect(current_app.config['db_link'])
@@ -1959,6 +2038,9 @@ def log_client_report():
 
         if len(str(report_caller)) < 5 or not report_type:
             return reply('error', 400, 'Missing report_caller or report_type', '')
+        report_params, params_error = clean_report_params(_data.get('params'))
+        if params_error:
+            return reply('error', 400, 'Invalid report params: ' + params_error, '')
 
         import uuid
         request_uid = str(uuid.uuid4())
@@ -1972,9 +2054,11 @@ def log_client_report():
             with dbconnect.cursor() as cursor:
                 cursor.execute(
                     """INSERT INTO dll_reports_downloadable_files
-                       (request_uid, file_path, report_caller, request_status, request_datestamp, report_type)
-                       VALUES(%s, %s, %s, %s, %s, %s)""",
-                    (request_uid, file_label, report_caller, 'completed', datestamp, report_type.upper())
+                       (request_uid, file_path, report_caller, request_status, request_datestamp,
+                        report_type, report_params)
+                       VALUES(%s, %s, %s, %s, %s, %s, %s)""",
+                    (request_uid, file_label, report_caller, 'completed', datestamp, report_type.upper(),
+                     json.dumps(report_params) if report_params is not None else None)
                 )
         return reply('success', 200, 'Report logged', {'request_uid': request_uid})
 
@@ -2829,6 +2913,15 @@ def overspeeding_report_data():
         start_ddmmyyyy = start_dt.strftime("%d-%m-%Y")
         end_ddmmyyyy = end_dt.strftime("%d-%m-%Y")
 
+        # Optional speed_limit (km/h): measure against the GPS history at this
+        # speed instead of listing the speed alerts that fired.
+        limit, problem = overspeed.speed_limit(payload_data['data'].get('speed_limit'))
+        if problem:
+            return reply('error', 400, problem, '')
+        if limit is not None and (end_dt - start_dt).days + 1 > overspeed.MAX_DAYS:
+            return reply('error', 400, 'Pick %d days or fewer for a report against a speed limit.'
+                         % overspeed.MAX_DAYS, '')
+
         # Fetch device names from Cassandra
         device_names = {}
         try:
@@ -2849,6 +2942,45 @@ def overspeeding_report_data():
             except Exception:
                 for imei in report_devices:
                     device_names[imei] = imei
+
+        if limit is not None:
+            dbconnect.close()
+            # One read per unit per day, compacted as it arrives: a busy unit
+            # logs about 13,000 fixes a day, too many to hold a month of at
+            # once. The reads run side by side; one after another, 3 units
+            # for a week took 17 s from a development machine.
+            days = []
+            day = start_dt
+            while day <= end_dt:
+                days.append(day.strftime("%d-%m-%Y"))
+                day += timedelta(days=1)
+
+            def _day_of(job):
+                device_imei, stamp = job
+                fixes, _ = location_store.fixes(
+                    _cassandra_session, device_imei, stamp, stamp,
+                    dedupe_coordinates=False, newest_first=False)
+                return device_imei, overspeed.compact(fixes, limit)
+
+            kept = {imei: [] for imei in report_devices}
+            from concurrent.futures import ThreadPoolExecutor
+            try:
+                with ThreadPoolExecutor(max_workers=overspeed.PARALLEL_READS) as pool:
+                    for device_imei, fixes in pool.map(
+                            _day_of, [(imei, stamp) for imei in report_devices for stamp in days]):
+                        kept[device_imei].extend(fixes)
+            except location_store.PositionsUnavailable as error:
+                logging.warning('overspeeding_report_data: positions unavailable: %s', error)
+                return reply('error', 503, 'Position data is temporarily unavailable, please retry', '')
+
+            all_events = []
+            for device_imei in report_devices:
+                rows = overspeed.episodes(kept[device_imei], limit)
+                if rows:
+                    all_events.append({device_names.get(device_imei, device_imei): rows})
+            if all_events:
+                return reply('success', 200, 'Found Overspeeding Events', all_events)
+            return reply('error', 400, 'No Overspeeding Events Found', '')
 
         with dbconnect:
             with dbconnect.cursor() as cursor:

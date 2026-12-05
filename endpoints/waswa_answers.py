@@ -4,9 +4,11 @@ waswa_answers.py — corrections, feedback and who may do what (Portal Phase A).
 The training loop's rules, in one place, so the chat path and the console
 cannot disagree about them:
 
-  * Who the caller is to Waswa. Three permissions (migration 041):
-    waswa.staff_knowledge, waswa.review, waswa.approve. Admin roles hold all
-    three. The global require_permission decorator lets `customer_tracker`
+  * Who the caller is to Waswa. Four permissions (migrations 041, 063):
+    waswa.staff_knowledge, waswa.review, waswa.approve, waswa.fleet_all_clients,
+    held only through role grants and only by 3D Services staff accounts
+    (globals.is_internal_account); platform admins hold all four. The global
+    require_permission decorator lets `customer_tracker`
     through every check; this module deliberately does not, because a fleet
     customer is exactly who must not read internal procedures or approve what
     Waswa tells other customers.
@@ -20,8 +22,11 @@ cannot disagree about them:
       - no currency amounts, ever (the pricing block extends to what staff
         write, not only to what documents say);
       - text about money, approvals or account actions is 'policy' and needs
-        two approvers; nobody can lower that;
-      - nobody approves their own correction (the database enforces it too);
+        two approvers who are not administrators; nobody can lower that;
+      - administrators approve corrections themselves, their own included,
+        and one administrator's approval puts a correction live (5 Dec 2026).
+        Anyone else never approves their own; the database refuses an
+        author's approval unless it is marked self_approved (migration 069);
       - editing an approved correction makes a new version; the old one stays
         live until the new one is approved, then retires.
 
@@ -37,19 +42,21 @@ from datetime import date, timedelta
 import psycopg2
 import psycopg2.extras
 
-from .globals import _get_user_permissions
+from .globals import _get_user_permissions, _is_platform_admin, is_internal_account
 
 PERM_STAFF = 'waswa.staff_knowledge'
 PERM_REVIEW = 'waswa.review'
 PERM_APPROVE = 'waswa.approve'
+# Read any client's fleet, not only the caller's own (migration 063).
+PERM_ALL_CLIENTS = 'waswa.fleet_all_clients'
 
-_ADMIN_ROLES = {'super_admin', 'system'}
-# Internal administrators get the whole console too. 'admin' is also the role
-# name a CUSTOMER organisation's own admin carries (account_type 'client'), and
-# a customer must never read internal documents or approve what Waswa tells
-# other customers — so these roles count only on a non-client account.
-_STAFF_ADMIN_ROLES = {'admin', 'sysadmin', 'sys_admin'}
-_CUSTOMER_ACCOUNT_TYPES = {'client', 'customer', 'customer_tracker'}
+_ALL_WASWA_PERMS = frozenset({PERM_STAFF, PERM_REVIEW, PERM_APPROVE, PERM_ALL_CLIENTS})
+
+# Internal administrators: may edit others' drafts and approve documents they
+# uploaded. Being one grants no Waswa permission by itself — those come from
+# the role's grants (migration 063) — and counts only on an internal account,
+# because 'admin' is also the role a customer organisation's own admin carries.
+_STAFF_ADMIN_ROLES = {'admin', 'super-admin', 'super_admin', 'sysadmin', 'sys_admin'}
 
 # How long an approved correction stands before someone must confirm it.
 DEFAULT_REVIEW_DAYS = 180
@@ -77,22 +84,23 @@ def caller(account_uid):
     if role is None:
         return None
     role_name = str(role or '').strip().lower()
-    account_kind = str(account_type or '').strip().lower()
-    is_admin = (role_name in _ADMIN_ROLES or account_kind == 'system_account'
-                or (role_name in _STAFF_ADMIN_ROLES
-                    and account_kind not in _CUSTOMER_ACCOUNT_TYPES))
+    is_internal = is_internal_account(role, account_type)
+    is_admin = is_internal and (_is_platform_admin(role, account_type)
+                                or role_name in _STAFF_ADMIN_ROLES)
     granted = set(permissions or [])
-    if account_kind in _CUSTOMER_ACCOUNT_TYPES:
-        # A customer account never holds a Waswa permission, even if someone
+    if not is_internal:
+        # Only 3D Services staff ever hold a Waswa permission, even if someone
         # ticks waswa.* on a role that customer admins share (e.g. 'admin').
         granted = {p for p in granted if not p.startswith('waswa.')}
-    if is_admin:
-        granted |= {PERM_STAFF, PERM_REVIEW, PERM_APPROVE}
+    elif _is_platform_admin(role, account_type):
+        # Platform admins pass every permission check in the platform.
+        granted |= _ALL_WASWA_PERMS
     return {
         'account_uid': str(account_uid),
         'role': role,
         'account_type': account_type,
         'account_root': account_root,
+        'is_internal': is_internal,
         'is_admin': is_admin,
         'permissions': sorted(p for p in granted if p.startswith('waswa.')),
         '_granted': granted,
@@ -462,12 +470,15 @@ def update_answer(cur, who, answer_uid, fields):
         " answer=%s, audience=%s, country_scope=%s, product_uid=%s, "
         " based_on_source_uid=%s, based_on_note=%s, review_due=%s, "
         " sensitivity=%s, approvals_required=%s, status='draft', "
-        " submitted_at=NULL, updated_at=NOW() WHERE answer_uid=%s",
+        " submitted_at=NULL, authored_by=%s, updated_at=NOW() "
+        "WHERE answer_uid=%s",
         (merged['question'], merged['question_variants'], merged['answer'],
          merged['audience'] or 'staff', merged['country_scope'],
          merged['product_uid'], merged['based_on_source_uid'],
          merged['based_on_note'], merged['review_due'], sensitivity,
-         required, answer_uid))
+         # Whoever last wrote the text is its author: an admin who rewrites
+         # someone else's draft must not then be able to approve it.
+         required, who['account_uid'], answer_uid))
     # Approvals were given to the old text. They do not carry over.
     cur.execute("DELETE FROM dll_waswa_answer_approvals WHERE answer_uid = %s",
                 (answer_uid,))
@@ -498,28 +509,44 @@ def decide_answer(cur, who, answer_uid, decision, note=None):
     if current['status'] != 'pending':
         raise RuleError(f"Only a submitted correction can be decided; this "
                         f"one is {current['status']}.", 409)
-    if current['authored_by'] == who['account_uid']:
+    # Administrators approve corrections themselves, their own included
+    # (business decision, 5 Dec 2026). Anyone else still needs another person.
+    own = current['authored_by'] == who['account_uid']
+    if own and not who.get('is_admin'):
         raise RuleError('You wrote this correction, so someone else has to '
                         'approve it.', 403)
     if decision == 'reject' and not _clean(note):
         raise RuleError('Say why it is rejected, so the author can fix it.')
 
+    # The database refuses an author's approval unless the row says it is a
+    # self-approval (migration 069), so it is only named when it is one.
+    columns = "answer_uid, approver_account_uid, decision, note"
+    values = [answer_uid, who['account_uid'], decision, _clean(note)]
+    if own:
+        columns += ", self_approved"
+        values.append(True)
     try:
         cur.execute(
-            "INSERT INTO dll_waswa_answer_approvals "
-            "(answer_uid, approver_account_uid, decision, note) "
-            "VALUES (%s, %s, %s, %s) "
+            f"INSERT INTO dll_waswa_answer_approvals ({columns}) "
+            f"VALUES ({', '.join(['%s'] * len(values))}) "
             "ON CONFLICT (answer_uid, approver_account_uid) DO UPDATE "
             "SET decision = EXCLUDED.decision, note = EXCLUDED.note, "
             "    created_at = NOW()",
-            (answer_uid, who['account_uid'], decision, _clean(note)))
+            values)
+    except psycopg2.errors.UndefinedColumn:
+        raise RuleError('Approving your own correction needs database '
+                        'migration 069, which has not been applied yet.', 503)
     except psycopg2.errors.CheckViolation:
         raise RuleError('You wrote this correction, so someone else has to '
                         'approve it.', 403)
 
+    # Recorded as such, so the log never reads as if two people agreed.
     log(cur, who, 'approval', f'correction_{decision}',
-        _clean(note) or f'{decision}d',
-        {'answer_uid': answer_uid, 'sensitivity': current['sensitivity']},
+        (_clean(note) or f'{decision}d')
+        + (' [self-approved: author is an administrator]'
+           if own and decision == 'approve' else ''),
+        {'answer_uid': answer_uid, 'sensitivity': current['sensitivity'],
+         'self_approved': own and decision == 'approve'},
         message_uid=current['source_message_uid'])
 
     if decision == 'reject':
@@ -530,7 +557,8 @@ def decide_answer(cur, who, answer_uid, decision, note=None):
     cur.execute("SELECT COUNT(*) FROM dll_waswa_answer_approvals "
                 "WHERE answer_uid=%s AND decision='approve'", (answer_uid,))
     approvals = cur.fetchone()[0]
-    if approvals < current['approvals_required']:
+    # One administrator's approval is enough, policy corrections included.
+    if approvals < current['approvals_required'] and not who.get('is_admin'):
         return get_answer(cur, answer_uid)
 
     review_due = current['review_due'] or (
@@ -634,7 +662,8 @@ def confirm_answer(cur, who, answer_uid, review_due=None, note=None):
     current = get_answer(cur, answer_uid, lock=True)
     if current['status'] != 'approved':
         raise RuleError('Only a live correction can be confirmed.', 409)
-    if current['authored_by'] == who['account_uid'] and current['sensitivity'] == 'policy':
+    if (current['authored_by'] == who['account_uid']
+            and current['sensitivity'] == 'policy' and not who.get('is_admin')):
         raise RuleError('A policy correction is confirmed by someone other '
                         'than its author.', 403)
     due = _normalise({'review_due': review_due}).get('review_due') if review_due \
@@ -745,6 +774,19 @@ def review_source(cur, who, source_uid, decision, note=None):
 def set_source_audience(cur, who, source_uid, audience):
     if audience not in ('staff', 'everyone'):
         raise RuleError("audience must be 'staff' or 'everyone'.")
+    if audience == 'everyone':
+        # Showing an internal document to customers is a second person's call,
+        # unless that person is an administrator: administrators upload and
+        # approve documents themselves (business decision, 5 Dec 2026).
+        cur.execute("SELECT ingested_by, audience FROM dll_waswa_sources "
+                    "WHERE source_uid=%s", (str(source_uid),))
+        row = cur.fetchone()
+        if not row:
+            raise RuleError('No such document.', 404)
+        if (row[1] != 'everyone' and row[0] and str(row[0]) == who['account_uid']
+                and not who.get('is_admin')):
+            raise RuleError('You uploaded this document, so someone else has '
+                            'to make it visible to customers.', 403)
     cur.execute("UPDATE dll_waswa_sources SET audience=%s, updated_at=NOW() "
                 "WHERE source_uid=%s RETURNING title",
                 (audience, str(source_uid)))

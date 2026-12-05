@@ -6,6 +6,7 @@ import uuid
 from flask import current_app
 from flask import g
 from .globals import reply, require_permission, require_auth, log_audit_event, is_customer_account
+from . import customer_roles
 
 
 rbac_bp = Blueprint('rbac', __name__)
@@ -885,3 +886,113 @@ def get_permission_role_counts():
     except Exception as error:
         _logger.exception('RBAC operation failed: %s', error)
         return reply('error', 500, 'An internal error occurred', '')
+
+
+# ==========================================
+# CUSTOMER TEAM ROLES (staff, from the CMS)
+# ==========================================
+# A customer's logins hold the team roles in customer_roles.py, which are not
+# in dll_roles. These let staff see those roles and a client's team; a role is
+# changed with PUT /users/<uid>/assign-role, which applies the same rules as
+# the console's Team page.
+
+
+@rbac_bp.route("/rbac/customer-roles", methods=["GET"])
+@require_permission('users.view')
+def get_customer_roles():
+    return reply('success', 200, 'Customer roles', list(customer_roles.CUSTOMER_ROLE_CATALOGUE))
+
+
+@rbac_bp.route("/rbac/clients/team-summary", methods=["GET"])
+@require_permission('users.view')
+def get_client_team_summary():
+    """Every client, with how many logins it has, how many active
+    administrators, and how many logins still hold an older role. Read only;
+    deactivated logins are left out, as on the team route below."""
+    dbconnect = psycopg2.connect(current_app.config['db_link'])
+    try:
+        with dbconnect:
+            with dbconnect.cursor() as cursor:
+                cursor.execute(
+                    "SELECT client_uid, client_name FROM dll_client_accounts "
+                    "WHERE (is_deleted = FALSE OR is_deleted IS NULL) ORDER BY client_name")
+                summary = {}
+                for uid, name in cursor.fetchall():
+                    summary[str(uid)] = {'client_uid': str(uid), 'client_name': name or '',
+                                         'logins': 0, 'active_admins': 0, 'older_roles': 0}
+                if summary:
+                    cursor.execute(
+                        "SELECT account_root, account_clearance, access_status "
+                        "FROM dll_access_relay WHERE account_root = ANY(%s) "
+                        "AND COALESCE(access_status, '') <> 'deactivated'",
+                        (list(summary),))
+                    for root, role, status in cursor.fetchall():
+                        row = summary.get(str(root))
+                        if row is None:
+                            continue
+                        row['logins'] += 1
+                        if customer_roles.manages_team(role) and (status or '') == 'active':
+                            row['active_admins'] += 1
+                        if not customer_roles.is_customer_role(role):
+                            row['older_roles'] += 1
+        clients = list(summary.values())
+        return reply('success', 200, f'{len(clients)} client(s)', clients)
+    except Exception as error:
+        _logger.exception('RBAC operation failed: %s', error)
+        return reply('error', 500, 'An internal error occurred', '')
+    finally:
+        dbconnect.close()
+
+
+@rbac_bp.route("/rbac/clients/<client_uid>/team", methods=["GET"])
+@require_permission('users.view')
+def get_client_team(client_uid):
+    """One client's logins and their roles. Deactivated logins are left out,
+    as on the customer's own Team page."""
+    dbconnect = psycopg2.connect(current_app.config['db_link'])
+    try:
+        with dbconnect:
+            with dbconnect.cursor() as cursor:
+                try:
+                    client = customer_roles.client_name(cursor, client_uid)
+                except customer_roles.RoleRefused:
+                    return reply('error', 404, 'Client not found', '')
+                cursor.execute(
+                    "SELECT account_uid, display_name, log_username, email, account_type, "
+                    "account_clearance, access_status, date_created, last_login_at "
+                    "FROM dll_access_relay WHERE account_root = %s "
+                    "AND COALESCE(access_status, '') <> 'deactivated' ORDER BY date_created",
+                    (str(client_uid),))
+                members = []
+                for (uid, name, username, email, account_type, role, status,
+                     created, last_login) in cursor.fetchall():
+                    members.append({
+                        'account_uid': uid,
+                        'display_name': name or username or '',
+                        'username': username or '',
+                        'email': email or '',
+                        'account_type': account_type,
+                        'role': role,
+                        'role_label': customer_roles.role_label(role),
+                        # An older role (e.g. 'admin', 'Final Tester') still
+                        # works; the CMS offers to change it to a team role.
+                        'is_team_role': customer_roles.is_customer_role(role),
+                        'manages_team': customer_roles.manages_team(role),
+                        'status': status or '',
+                        'date_created': str(created or ''),
+                        'last_login_at': last_login.isoformat() if hasattr(last_login, 'isoformat')
+                        else (str(last_login) if last_login else None),
+                    })
+        active_admins = sum(1 for m in members if m['manages_team'] and m['status'] == 'active')
+        return reply('success', 200, f'{len(members)} login(s)', {
+            'client_uid': client_uid,
+            'client_name': client,
+            'active_admins': active_admins,
+            'members': members,
+            'roles': list(customer_roles.CUSTOMER_ROLE_CATALOGUE),
+        })
+    except Exception as error:
+        _logger.exception('RBAC operation failed: %s', error)
+        return reply('error', 500, 'An internal error occurred', '')
+    finally:
+        dbconnect.close()

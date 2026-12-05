@@ -9,6 +9,7 @@ from .geozones import geozones_bp
 from .groups import groups_bp
 from .data_handler import data_handler_bp
 from .finance import finance_bp
+from .invoice_requests import invoice_requests_bp
 from .json_reports_data import _jsonReports_data_bp
 from .tokens_billing import _token_billing
 from .veba import _veba
@@ -35,8 +36,11 @@ from .fleet import fleet_bp
 from .tokens_usage_routes import token_usage_bp
 from .referrals import referrals_bp
 from .driver_registry import driver_registry_bp
+from .drivers import driversbp
 from .fuel_registry import fuel_registry_bp
 from .stop_engine import stop_engine_bp
+from .branding import branding_bp
+from .staff_monitor import staff_monitor_bp
 from .access_guard import register_access_guard
 
 def Sentinel_Fleet():
@@ -52,6 +56,7 @@ def Sentinel_Fleet():
     app.register_blueprint(groups_bp)
     app.register_blueprint(data_handler_bp)
     app.register_blueprint(finance_bp)
+    app.register_blueprint(invoice_requests_bp)
     app.register_blueprint(_jsonReports_data_bp)
     app.register_blueprint(_token_billing)
     app.register_blueprint(_veba)
@@ -78,8 +83,13 @@ def Sentinel_Fleet():
     app.register_blueprint(token_usage_bp)
     app.register_blueprint(referrals_bp)
     app.register_blueprint(driver_registry_bp)
+    # Driver scoring rules and scorecards (drivers.py) -- written long ago,
+    # never registered until now.
+    app.register_blueprint(driversbp)
     app.register_blueprint(fuel_registry_bp)
     app.register_blueprint(stop_engine_bp)
+    app.register_blueprint(branding_bp)
+    app.register_blueprint(staff_monitor_bp)
 
     # Register metrics middleware
     register_metrics_middleware(app)

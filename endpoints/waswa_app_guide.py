@@ -59,6 +59,13 @@ APPS = {
         'prefix': 'OLIWA Mobile App Guide',
         'applies_to': 'the OLIWA mobile app (Android and iOS)',
     },
+    # The customer web console (oliwa_v1_release/docs/user-guide). Its own
+    # guide: asked "how do I ...?" from the console, Waswa used to give the
+    # mobile app's steps ("tap the menu ☰") as the console's.
+    'oliwa-web': {
+        'prefix': 'OLIWA Web Console Guide',
+        'applies_to': 'the OLIWA web console (in a browser)',
+    },
 }
 
 MAX_ARTICLES = 200
@@ -221,6 +228,11 @@ def sync(cur, who, app, payload):
                            'waswa.approve permission: a sync approves its own '
                            'uploads. Sync without publish to leave the new '
                            'versions for a reviewer.', 403)
+    if prune and not wa.can(who, wa.PERM_APPROVE):
+        # Pruning removes live documents, which in the console needs approve.
+        raise wa.RuleError('prune=true needs the waswa.approve permission: '
+                           'it removes live documents. Sync without prune.',
+                           403)
 
     steps = plan(cur, app, articles)
     if dry_run:
@@ -300,6 +312,12 @@ def _superseded_pending(cur, who, source_uid):
     except wa.RuleError:
         return None
     if doc['active'] and doc['review_status'] == 'pending':
+        if not wa.can(who, wa.PERM_APPROVE):
+            # Rejecting a version is an approver's decision in the console.
+            raise wa.RuleError(
+                f"\"{doc.get('title') or source_uid}\" has a version waiting "
+                'for review. An approver must decide it before this sync can '
+                'replace it.', 409)
         wd.review(cur, who, source_uid, 'reject',
                   'Replaced by a newer app guide sync before it was reviewed.')
         return _live_base(cur, doc['replaces_source_uid'])

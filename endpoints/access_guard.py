@@ -115,6 +115,7 @@ STAFF_ONLY_PREFIXES = (
     '/billing/subscriptions/',
     '/resources/admin/',
     '/referrals/admin/',
+    '/staff/',
 )
 STAFF_ONLY_RULES = frozenset({
     # whole-platform numbers (the per-client versions stay available)

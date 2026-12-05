@@ -120,13 +120,28 @@ def test_first_sync_creates_and_a_repeat_writes_nothing():
 
 
 def test_a_change_supersedes_an_unreviewed_version():
+    changed = _articles(**{
+        'create-thing': '## Steps\n\n1. Open **Things**.\n2. Tap **Add**.'
+                        '\n3. Tap **Create**.'})
     with _Tx() as t:
         first = _sync(t, t.reviewer, _articles())
         old = next(s['source_uid'] for s in first['steps']
                    if s['slug'] == 'create-thing')
-        second = _sync(t, t.reviewer, _articles(**{
-            'create-thing': '## Steps\n\n1. Open **Things**.\n2. Tap **Add**.'
-                            '\n3. Tap **Create**.'}), commit=COMMIT_2)
+        # Rejecting the version still waiting for review is an approver's
+        # decision (waswa_app_guide._superseded_pending): a reviewer's sync
+        # is refused before anything is written...
+        try:
+            _sync(t, t.reviewer, changed, commit=COMMIT_2)
+        except t.wa.RuleError as error:
+            assert error.status == 409 and 'waiting for review' in str(error)
+        else:
+            raise AssertionError('a reviewer rejected a pending version')
+    with _Tx() as t:
+        # ...and an approver's sync replaces it.
+        first = _sync(t, t.reviewer, _articles())
+        old = next(s['source_uid'] for s in first['steps']
+                   if s['slug'] == 'create-thing')
+        second = _sync(t, t.admin, changed, commit=COMMIT_2)
         assert second['counts'] == {'update': 1, 'unchanged': 1}, second['counts']
         _, docs = t.sources()
         assert docs[old][0] == 'rejected', docs[old]

@@ -44,7 +44,8 @@ import psycopg2.extras
 from flask import Blueprint, current_app, g, request, send_from_directory
 from werkzeug.utils import secure_filename
 
-from .globals import log_audit_event, reply, require_permission
+from .globals import (is_customer_account, log_audit_event, reply, require_permission,
+                      require_team_can_change)
 
 marketplace_bp = Blueprint("marketplace", __name__)
 _logger = logging.getLogger("marketplace")
@@ -149,6 +150,24 @@ def _load_listing_owner(cursor, listing_uid: str) -> Optional[str]:
     if isinstance(row, dict):
         return row.get("account_root")
     return row[0]
+
+
+def _reading_root() -> tuple[str, bool]:
+    """(the account whose own listings / bookings a read is about, is_customer).
+
+    These reads took account_root from the query string. A customer's is now
+    always their own account from the session, whatever the query names: the
+    access guard refused another account's id for customers, but the route
+    itself trusted it, so the guard was the only thing in the way. 3D
+    Services staff (and platform admins) may still name a client, which is
+    how a per-client view is asked for; without one they read their own.
+    """
+    user = getattr(g, "current_user", None) or {}
+    session_root = str(user.get("account_root") or "").strip()
+    customer = is_customer_account(user.get("role"), user.get("account_type"))
+    if customer:
+        return session_root, True
+    return (request.args.get("account_root") or session_root or "").strip(), False
 
 
 def _enforce_owner(cursor, listing_uid: str, claimed_account_root: str):
@@ -319,6 +338,7 @@ def _set_status(
 
 @marketplace_bp.route("/veba/listings/create", methods=["POST"])
 @require_permission("can_list_asset_on_marketplace")
+@require_team_can_change('marketplace listings', minimum='administrator')
 def create_listing():
     """Create a new VEBA marketplace listing for an asset.
 
@@ -497,7 +517,7 @@ def list_listings():
         status        — optional filter (active|paused|archived|draft). Only
                         meaningful for scope=owner; ignored otherwise.
     """
-    account_root = request.args.get("account_root") or ""
+    account_root, _ = _reading_root()
     scope = (request.args.get("scope") or "marketplace").lower()
     status_filter = request.args.get("status")
 
@@ -576,7 +596,7 @@ def get_listing_by_uid(listing_uid: str):
                        by this account are also returned. Without it, only
                        public listings are visible.
     """
-    account_root = request.args.get("account_root") or ""
+    account_root, _ = _reading_root()
 
     try:
         dbconnect = _open_conn()
@@ -652,6 +672,7 @@ def get_listing_for_asset(asset_uid: str):
 
 @marketplace_bp.route("/veba/listings/<listing_uid>/update", methods=["PUT"])
 @require_permission("can_edit_asset_listing")
+@require_team_can_change('marketplace listings', minimum='administrator')
 def update_listing(listing_uid: str):
     """Partial update of a listing's commercial terms.
 
@@ -784,6 +805,7 @@ def update_listing(listing_uid: str):
 
 @marketplace_bp.route("/veba/listings/<listing_uid>/pause", methods=["PUT"])
 @require_permission("can_edit_asset_listing")
+@require_team_can_change('marketplace listings', minimum='administrator')
 def pause_listing(listing_uid: str):
     # Derive tenant from JWT — ignore body account_root
     account_root = g.current_user.get("account_root", "")
@@ -800,6 +822,7 @@ def pause_listing(listing_uid: str):
 
 @marketplace_bp.route("/veba/listings/<listing_uid>/reactivate", methods=["PUT"])
 @require_permission("can_edit_asset_listing")
+@require_team_can_change('marketplace listings', minimum='administrator')
 def reactivate_listing(listing_uid: str):
     account_root = g.current_user.get("account_root", "")
     updated_by   = g.current_user.get("account_uid", "")
@@ -815,6 +838,7 @@ def reactivate_listing(listing_uid: str):
 
 @marketplace_bp.route("/veba/listings/<listing_uid>/archive", methods=["PUT"])
 @require_permission("can_edit_asset_listing")
+@require_team_can_change('marketplace listings', minimum='administrator')
 def archive_listing(listing_uid: str):
     account_root = g.current_user.get("account_root", "")
     updated_by   = g.current_user.get("account_uid", "")
@@ -834,6 +858,7 @@ def archive_listing(listing_uid: str):
 
 @marketplace_bp.route("/veba/listings/<listing_uid>/delete", methods=["DELETE"])
 @require_permission("can_edit_asset_listing")
+@require_team_can_change('marketplace listings', minimum='administrator')
 def delete_listing(listing_uid: str):
     """Permanently delete a VEBA listing.
 
@@ -923,6 +948,7 @@ def delete_listing(listing_uid: str):
 
 @marketplace_bp.route("/veba/assets/<asset_uid>/photo", methods=["POST"])
 @require_permission("can_edit_asset_listing")
+@require_team_can_change('marketplace listings', minimum='administrator')
 def upload_asset_photo(asset_uid: str):
     """Upload a single hero photo for an asset.
 
@@ -1328,6 +1354,7 @@ def _set_request_status(
 
 @marketplace_bp.route("/veba/booking-requests/create", methods=["POST"])
 @require_permission("can_book_asset")
+@require_team_can_change('booking requests')
 def create_booking_request():
     """Create a booking request against a published listing.
 
@@ -1455,12 +1482,15 @@ def list_booking_requests():
 
         status        — optional filter (any BookingRequestStatus).
     """
-    account_root = request.args.get("account_root") or ""
+    account_root, customer = _reading_root()
     direction = (request.args.get("direction") or "incoming").lower()
     status_filter = request.args.get("status")
 
     if direction not in ("incoming", "outgoing", "both", "all"):
         return reply("error", 400, "direction must be 'incoming', 'outgoing', 'both', or 'all'", "")
+    if direction == "all" and customer:
+        # Every account's requests: the CMS operator view only.
+        return reply("error", 403, "This action is not available to customer accounts.", "")
     if direction != "all" and not account_root:
         return reply("error", 400, "account_root is required (unless direction=all)", "")
 
@@ -1521,6 +1551,7 @@ def list_booking_requests():
 
 @marketplace_bp.route("/veba/booking-requests/<request_uid>/approve", methods=["PUT"])
 @require_permission("can_approve_booking_request")
+@require_team_can_change('booking requests for your assets', minimum='administrator')
 def approve_booking_request(request_uid: str):
     account_root = g.current_user.get("account_root", "")
     updated_by   = g.current_user.get("account_uid", "")
@@ -1536,6 +1567,7 @@ def approve_booking_request(request_uid: str):
 
 @marketplace_bp.route("/veba/booking-requests/<request_uid>/reject", methods=["PUT"])
 @require_permission("can_reject_booking_request")
+@require_team_can_change('booking requests for your assets', minimum='administrator')
 def reject_booking_request(request_uid: str):
     account_root = g.current_user.get("account_root", "")
     updated_by   = g.current_user.get("account_uid", "")
@@ -1555,6 +1587,7 @@ def reject_booking_request(request_uid: str):
 
 @marketplace_bp.route("/veba/booking-requests/<request_uid>/cancel", methods=["PUT"])
 @require_permission("can_book_asset")
+@require_team_can_change('booking requests')
 def cancel_booking_request(request_uid: str):
     """Requester cancels their own pending booking request.
 
@@ -1581,6 +1614,7 @@ def cancel_booking_request(request_uid: str):
 
 @marketplace_bp.route("/veba/booking-requests/<request_uid>/fulfill", methods=["PUT"])
 @require_permission("can_approve_booking_request")
+@require_team_can_change('booking requests for your assets', minimum='administrator')
 def fulfill_booking_request(request_uid: str):
     """Owner marks an approved booking request as fulfilled.
 
@@ -1607,6 +1641,7 @@ def fulfill_booking_request(request_uid: str):
 
 @marketplace_bp.route("/veba/booking-requests/<request_uid>/archive", methods=["PUT"])
 @require_permission("can_archive_booking_request")
+@require_team_can_change('booking requests for your assets', minimum='administrator')
 def archive_booking_request(request_uid: str):
     """CMS operator archives a resolved booking request.
 
@@ -1683,6 +1718,7 @@ def archive_booking_request(request_uid: str):
 
 @marketplace_bp.route("/veba/booking-requests/<request_uid>/delete", methods=["DELETE"])
 @require_permission("can_delete_booking_request")
+@require_team_can_change('booking requests for your assets', minimum='administrator')
 def delete_booking_request(request_uid: str):
     """CMS operator permanently deletes a booking request.
 

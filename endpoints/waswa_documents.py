@@ -40,6 +40,10 @@ from flask import current_app
 from .waswa_answers import RuleError, log, can, PERM_APPROVE
 
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+# A .docx/.xlsx is a zip. Its unpacked size and file count are checked before
+# anything is unpacked: a small file can expand to gigabytes (a zip bomb).
+MAX_UNZIPPED_BYTES = 200 * 1024 * 1024
+MAX_ZIP_ENTRIES = 5000
 ALLOWED = {'.pdf', '.docx', '.xlsx', '.md', '.txt'}
 UPLOADABLE_LEVELS = (2, 3, 4, 5, 6)   # level 1 is structured product data only
 DOCUMENT_TYPES = ('procedure', 'policy', 'manual', 'faq', 'strategy',
@@ -105,6 +109,20 @@ def upload_root():
 # ── Conversion ─────────────────────────────────────────────────────────────
 
 _W = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'
+
+
+def _check_zip(data, ext):
+    """Refuse an Office file whose contents would unpack too large."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            entries = archive.infolist()
+    except zipfile.BadZipFile:
+        raise RuleError(f'This {ext} could not be opened. Save it again and '
+                        're-upload.')
+    if (len(entries) > MAX_ZIP_ENTRIES
+            or sum(e.file_size for e in entries) > MAX_UNZIPPED_BYTES):
+        raise RuleError(f'This {ext} is too large once opened. Split it into '
+                        'smaller documents and upload those.')
 
 
 def _docx_to_markdown(data, title):
@@ -219,6 +237,9 @@ def to_markdown(filename, data, title, workdir):
     path = os.path.join(workdir, 'original' + ext)
     with open(path, 'wb') as handle:
         handle.write(data)
+
+    if ext in ('.docx', '.xlsx'):
+        _check_zip(data, ext)
 
     if ext == '.pdf':
         markdown = _pdf_to_markdown(path, title)
@@ -445,12 +466,17 @@ def review(cur, who, source_uid, decision, note=None):
                 (decision, who['account_uid'], str(source_uid)))
 
     replaced = None
+    revived = None
     if decision == 'approved' and doc['replaces_source_uid']:
         # The moment the new version goes live, the old one stops answering.
         cur.execute("UPDATE dll_waswa_sources SET superseded_by=%s, updated_at=NOW() "
                     "WHERE source_uid=%s AND superseded_by IS NULL RETURNING title",
                     (str(source_uid), doc['replaces_source_uid']))
         replaced = cur.fetchone()[0] if cur.rowcount else None
+    elif decision != 'approved':
+        # A live version taken back (rejected, or back to pending) hands the
+        # document back to the version it replaced.
+        revived = _revive_previous(cur, doc)
 
     # Self-approval is recorded as such. Whoever reads this log later must be
     # able to see that one person did both steps, rather than it looking like
@@ -460,12 +486,32 @@ def review(cur, who, source_uid, decision, note=None):
     log(cur, who, 'approval', f'document_{decision}',
         (_clean(note) or f"{doc['title']}: {decision}"
          + (f' (replaces {replaced})' if replaced else ''))
+        + (f' (previous version live again: {revived})' if revived else '')
         + (' [self-approved: uploader is an administrator]' if self_approved else ''),
         {'source_uid': str(source_uid), 'replaced': doc['replaces_source_uid'],
+         'previous_version_live_again': bool(revived),
          'self_approved': self_approved})
     result = get_source(cur, source_uid)
     result['replaced_title'] = replaced
+    result['previous_version_live_again'] = revived
     return result
+
+
+def _revive_previous(cur, doc):
+    """Make the version [doc] replaced live again, if [doc] had superseded it.
+
+    K6: removing (or rejecting) a bad new version used to leave NO live
+    version -- the old one stayed marked superseded, could not be restored
+    (it was never removed) and could not be uploaded against ("already
+    replaced"). Only the supersession [doc] itself made is undone, so a chain
+    steps back exactly one version. Returns the revived title, or None.
+    """
+    if not doc.get('replaces_source_uid'):
+        return None
+    cur.execute("UPDATE dll_waswa_sources SET superseded_by=NULL, updated_at=NOW() "
+                "WHERE source_uid=%s AND superseded_by=%s RETURNING title",
+                (doc['replaces_source_uid'], str(doc['source_uid'])))
+    return cur.fetchone()[0] if cur.rowcount else None
 
 
 def remove(cur, who, source_uid, reason):
@@ -478,14 +524,20 @@ def remove(cur, who, source_uid, reason):
                 "removed_at=NOW(), removed_reason=%s, updated_at=NOW() "
                 "WHERE source_uid=%s",
                 (who['account_uid'], _clean(reason), str(source_uid)))
+    # Removing the live version gives the document back to the version it
+    # replaced, instead of leaving none live (K6).
+    revived = _revive_previous(cur, doc)
     cur.execute("SELECT COUNT(*) FROM dll_waswa_answers "
                 "WHERE based_on_source_uid=%s AND needs_recheck", (str(source_uid),))
     flagged = cur.fetchone()[0]
-    log(cur, who, 'override', 'document_removed', _clean(reason),
+    log(cur, who, 'override', 'document_removed',
+        _clean(reason) + (f' (previous version live again: {revived})' if revived else ''),
         {'source_uid': str(source_uid), 'title': doc['title'],
-         'corrections_flagged': flagged})
+         'corrections_flagged': flagged,
+         'previous_version_live_again': bool(revived)})
     result = get_source(cur, source_uid)
     result['corrections_flagged'] = flagged
+    result['previous_version_live_again'] = revived
     return result
 
 
@@ -496,11 +548,28 @@ def restore(cur, who, source_uid):
     if doc['superseded_by']:
         raise RuleError('A newer version of this document is live. Remove '
                         'that one instead of restoring this.', 409)
+    # Restoring an approved new version makes it live again, so it takes over
+    # from the version it replaced -- unless a DIFFERENT version has gone live
+    # since, which would leave two live versions of one document.
+    previous = None
+    if doc['review_status'] == 'approved' and doc['replaces_source_uid']:
+        previous = get_source(cur, doc['replaces_source_uid'], lock=True)
+        if previous['superseded_by'] and previous['superseded_by'] != str(source_uid):
+            raise RuleError(f'Another version of "{previous["title"]}" has gone live '
+                            'since this one was removed. Remove that version '
+                            'first, or upload this one again as a new version.', 409)
     cur.execute("UPDATE dll_waswa_sources SET active=TRUE, removed_by=NULL, "
                 "removed_at=NULL, removed_reason=NULL, updated_at=NOW() "
                 "WHERE source_uid=%s", (str(source_uid),))
-    log(cur, who, 'override', 'document_restored', doc['title'],
-        {'source_uid': str(source_uid)})
+    took_over = None
+    if previous is not None:
+        cur.execute("UPDATE dll_waswa_sources SET superseded_by=%s, updated_at=NOW() "
+                    "WHERE source_uid=%s AND superseded_by IS NULL RETURNING title",
+                    (str(source_uid), previous['source_uid']))
+        took_over = cur.fetchone()[0] if cur.rowcount else None
+    log(cur, who, 'override', 'document_restored',
+        doc['title'] + (f' (replaces {took_over} again)' if took_over else ''),
+        {'source_uid': str(source_uid), 'replaces_again': bool(took_over)})
     return get_source(cur, source_uid)
 
 

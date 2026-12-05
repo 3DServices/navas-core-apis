@@ -81,7 +81,15 @@ class DataClient:
     # ── who and what ───────────────────────────────────────────────────
 
     def audience(self):
-        return self._call('GET', '/caller')['audience']
+        return self.caller()['audience']
+
+    def caller(self):
+        """{'audience', 'is_internal', 'can_review', 'all_clients'}."""
+        return self._call('GET', '/caller')
+
+    def allowance(self):
+        """{'allowed', 'reason', 'retry_after'}: may this account ask now."""
+        return self._call('GET', '/allowance')
 
     def context(self, surface):
         """{'scope', 'rendered', 'zero_state_note', 'unknown'}"""
@@ -94,9 +102,10 @@ class DataClient:
 
     # ── conversation record ───────────────────────────────────────────
 
-    def open_conversation(self, surface, requested_uid=None):
+    def open_conversation(self, surface, requested_uid=None, fresh=False):
         return self._call('POST', '/conversations', json={
             'surface': surface, 'conversation_uid': requested_uid,
+            'new_conversation': bool(fresh),
         })['conversation_uid']
 
     def history(self, conversation_uid, limit):

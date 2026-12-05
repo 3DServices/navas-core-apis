@@ -37,19 +37,16 @@ import bcrypt
 import psycopg2
 from flask import Blueprint, current_app, g, request
 
+from .customer_roles import (TEAM_ADMIN_ROLES, TEAM_ROLES, RoleRefused,
+                             ensure_an_admin_remains)
 from .globals import (reply, require_auth, log_audit_event,
                       is_customer_account)
 
 team_bp = Blueprint('team_bp', __name__)
 _log = logging.getLogger('team')
 
-TEAM_ROLES = {
-    'client_admin': 'Administrator',
-    'client_operator': 'Operator',
-    'client_viewer': 'Viewer',
-}
-# The account's first login and a customer org's own admin manage the team too.
-TEAM_ADMIN_ROLES = frozenset({'client_admin', 'customer', 'customer_tracker', 'admin'})
+# TEAM_ROLES and TEAM_ADMIN_ROLES come from customer_roles.py, shared with the
+# CMS, which can give the same roles to a customer's logins.
 
 _USERNAME = re.compile(r'^[A-Za-z0-9._@-]{3,60}$')
 _EMAIL = re.compile(r'^[^@\s]+@[^@\s]+\.[^@\s]+$')
@@ -136,7 +133,7 @@ def _audit(user, action, obj, meta=None):
 def _handle(fn):
     try:
         return fn()
-    except TeamError as error:
+    except (TeamError, RoleRefused) as error:
         return reply('error', error.status, str(error), '')
     except Exception as error:      # noqa: BLE001
         _log.exception('team request failed: %s', error)
@@ -257,6 +254,8 @@ def team_update(uid):
                         raise TeamError('Choose Administrator, Operator or Viewer.')
                     if is_me:
                         raise TeamError('You can\'t change your own role. Ask another administrator.')
+                    ensure_an_admin_remains(cur, user['account_root'], uid,
+                                            member['role'], member['status'], new_role=role)
                     cur.execute("UPDATE dll_access_relay SET account_clearance = %s WHERE account_uid = %s",
                                 (role, uid))
                     changes.append(f'role to {TEAM_ROLES[role]}')
@@ -267,6 +266,8 @@ def team_update(uid):
                         raise TeamError('Status must be active or blocked.')
                     if is_me:
                         raise TeamError('You can\'t block yourself.')
+                    ensure_an_admin_remains(cur, user['account_root'], uid,
+                                            member['role'], member['status'], new_status=status)
                     cur.execute("UPDATE dll_access_relay SET access_status = %s WHERE account_uid = %s",
                                 (status, uid))
                     changes.append('unblocked' if status == 'active' else 'blocked')
@@ -317,6 +318,8 @@ def team_remove(uid):
                 member = _row_to_member(cols, row, user['account_uid'])
                 if member['is_me']:
                     raise TeamError('You can\'t remove yourself.')
+                ensure_an_admin_remains(cur, user['account_root'], uid,
+                                        member['role'], member['status'], new_status=_REMOVED)
                 cur.execute("UPDATE dll_access_relay SET access_status = %s WHERE account_uid = %s",
                             (_REMOVED, uid))
         finally:
@@ -333,7 +336,9 @@ def team_remove(uid):
 _KINDS = {
     'signins': ('LOGIN', 'LOGOUT'),
     'failed': ('LOGIN_FAILED',),
-    'team': ('TEAM_USER_ADDED', 'TEAM_USER_CHANGED', 'TEAM_PASSWORD_RESET', 'TEAM_USER_REMOVED'),
+    # ASSIGN_ROLE: a role 3D Services staff changed from the CMS (users.py).
+    'team': ('TEAM_USER_ADDED', 'TEAM_USER_CHANGED', 'TEAM_PASSWORD_RESET', 'TEAM_USER_REMOVED',
+             'ASSIGN_ROLE'),
 }
 
 
@@ -375,7 +380,10 @@ def team_audit():
 
         events = []
         for ts, actor, action, obj, ip in rows:
-            who = by_uid.get(actor) or by_username.get(actor) or actor
+            who = by_uid.get(actor) or by_username.get(actor)
+            if not who:
+                # Staff are not in the customer's account: don't show their uid.
+                who = '3D Services staff' if action == 'ASSIGN_ROLE' else actor
             events.append({
                 'timestamp': ts.isoformat() + 'Z' if hasattr(ts, 'isoformat') else str(ts),
                 'who': who,

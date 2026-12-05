@@ -489,7 +489,7 @@ TOOL_SPECS = [
                             'Omit unless the question names a kind of '
                             'document.')},
                     'limit': {'type': 'integer',
-                              'description': 'Results to return, 1-8. Default 4.'},
+                              'description': 'Results to return, 1-8. Default 6.'},
                 },
                 'required': ['query'],
             },
@@ -501,12 +501,13 @@ TOOL_SPECS = [
             'name': 'app_guide_search',
             'description': (
                 'Step-by-step instructions for doing something in the OLIWA '
-                'mobile app: which screen, which button, what to enter, what '
-                'happens next. Use this FIRST for any "how do I ...", "where '
-                'is ...", "why can\'t I ..." question about using the app. '
-                'It searches only the app guide, which is kept in step with '
-                'the app itself. Returns found: false when the guide does not '
-                'cover it.'),
+                'app the person is using (the mobile app or the web console): '
+                'which screen, which button, what to enter, what happens '
+                'next. Use this FIRST for any "how do I ...", "where is ...", '
+                '"why can\'t I ..." question about using the app. It searches '
+                'only that app\'s guide, which is kept in step with the app '
+                'itself; "guide" in the result names which one. Returns '
+                'found: false when the guide does not cover it.'),
             'parameters': {
                 'type': 'object',
                 'properties': {
@@ -517,7 +518,7 @@ TOOL_SPECS = [
                             'app uses, e.g. "add a vehicle", "top up tokens", '
                             '"export a trip report".')},
                     'limit': {'type': 'integer',
-                              'description': 'Results to return, 1-8. Default 4.'},
+                              'description': 'Results to return, 1-8. Default 3.'},
                 },
                 'required': ['query'],
             },
@@ -543,6 +544,14 @@ TOOL_SPECS = [
 ]
 
 APP_GUIDE_APP = 'oliwa-mobile'
+# Each app's guide, by the name its articles are synced under
+# (waswa_app_guide.APPS) -> how an answer should name it. The app searched is
+# chosen by the server from the surface the question came from
+# (assistant._guide_for), never by the model.
+GUIDE_APPS = {
+    'oliwa-mobile': 'OLIWA mobile app',
+    'oliwa-web': 'OLIWA web console',
+}
 
 
 # Where a question's words are found in an app-guide article, and what each
@@ -652,8 +661,9 @@ def _article_search(cur, query, app, limit, audience):
     return cur.fetchall() if cur.rowcount > 0 else []
 
 
-def app_guide_search(query, limit=None, audience='everyone'):
-    """Search the OLIWA mobile app's own guide, and nothing else.
+def app_guide_search(query, limit=None, audience='everyone', app=None):
+    """Search one OLIWA app's own guide, and nothing else: [app] is
+    'oliwa-mobile' (the default) or 'oliwa-web', the customer web console.
 
     Separate from knowledge_search on purpose. Asked how to do something in
     the app, a general search ranks the CMS manual -- 54 passages on
@@ -664,20 +674,25 @@ def app_guide_search(query, limit=None, audience='everyone'):
     query = (query or '').strip()
     if not query:
         return {'found': False, 'reason': 'no query given', 'results': []}
+    if app not in GUIDE_APPS:
+        app = APP_GUIDE_APP
+    guide = GUIDE_APPS[app]
     limit = max(1, min(int(limit or _ARTICLE_DEFAULT_LIMIT), _MAX_LIMIT))
     conn = _connect()
     try:
         conn.autocommit = True
         with conn.cursor() as cur:
-            rows = _article_search(cur, query, APP_GUIDE_APP, limit, audience)
+            rows = _article_search(cur, query, app, limit, audience)
     finally:
         conn.close()
     if not rows:
-        return {'found': False, 'results': [], 'notes': [], 'reason': (
-            'The OLIWA mobile app guide does not cover this. Do not answer '
-            'with steps from another application (such as the NAVAS CMS) as '
-            'if they were app steps; say the app guide does not cover it and '
-            'offer who can help.')}
+        return {'found': False, 'results': [], 'notes': [], 'guide': guide,
+                'reason': (
+                    f'The {guide} guide does not cover this. Do not answer '
+                    'with steps from another application (such as the NAVAS '
+                    'CMS or another OLIWA app) as if they were steps in the '
+                    f'{guide}; say its guide does not cover it and offer who '
+                    'can help.')}
     results = []
     for (source_uid, title, level, label, doc_type, version, doc_date,
          category, review, body, score) in rows:
@@ -699,13 +714,13 @@ def app_guide_search(query, limit=None, audience='everyone'):
             'review_status': review,
             'score': round(float(score), 4),
         })
-    notes = ['each result is a whole app guide article: give its steps in '
-             'order, with the app\'s own labels']
+    notes = [f'each result is a whole {guide} guide article: give its steps '
+             'in order, with its own labels']
     if len(results) > 1 and results[1]['score'] >= 0.8 * results[0]['score']:
         notes.append('more than one article matches closely; if the question '
                      'could mean either task, ask which one they mean')
-    return {'found': True, 'matched_on': 'article', 'count': len(results),
-            'results': results, 'notes': notes}
+    return {'found': True, 'matched_on': 'article', 'guide': guide,
+            'count': len(results), 'results': results, 'notes': notes}
 
 
 _DISPATCH = {

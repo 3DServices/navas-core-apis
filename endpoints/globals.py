@@ -343,7 +343,10 @@ def _load_user_permissions(account_uid):
 # may use exactly the endpoints below, which act on their own fleet, and
 # nothing else. Staff-only endpoints (clients, users, RBAC, audit, token and
 # product catalogue changes) answer 403 to every customer account.
-CUSTOMER_ROLES = frozenset({'customer', 'customer_tracker'})
+# A customer team's roles (customer_roles.TEAM_ROLES) are here too, so a login
+# holding one is a customer whatever its account_type says.
+CUSTOMER_ROLES = frozenset({'customer', 'customer_tracker',
+                            'client_admin', 'client_operator', 'client_viewer'})
 CUSTOMER_ACCOUNT_TYPES = frozenset({'client', 'customer', 'customer_tracker'})
 CUSTOMER_PERMISSIONS = frozenset({
     # their own devices, balance, subscriptions and payments
@@ -371,6 +374,24 @@ def is_customer_account(role, account_type):
 
 def _is_platform_admin(role, account_type):
     return role in ('super_admin', 'system') or account_type == 'system_account'
+
+
+# 3D Services' own account types, as stored in dll_access_relay (the column is
+# free text and both spellings are live, hence the lower-casing). Every staff
+# login is one of these; every customer login is a client/customer type.
+INTERNAL_ACCOUNT_TYPES = frozenset({'inhouse', 'admin', 'operator', 'system_account'})
+
+
+def is_internal_account(role, account_type):
+    """True only for a 3D Services staff login.
+
+    Stricter than `not is_customer_account(...)`: an account type nobody has
+    listed is NOT staff. Used where being wrong would show one customer's data
+    or internal material to another (Waswa), so an unknown type fails closed.
+    """
+    if is_customer_account(role, account_type):
+        return False
+    return str(account_type or '').strip().lower() in INTERNAL_ACCOUNT_TYPES
 
 
 def resolve_wallet_owner(cursor, uid):
@@ -628,6 +649,54 @@ def require_signed_in(f):
             return f(*args, **kwargs)
         return require_auth(f)(*args, **kwargs)
     return decorated_function
+
+
+# A customer team's roles (team.py TEAM_ROLES), by what they may change, as
+# the console grants them (oliwa auth/customerAccess.ts):
+#   viewer         looks only
+#   operator       also geofences, alert rules, drivers, fuel, booking requests
+#   administrator  also marketplace listings, answering booking requests, the team
+# The console hid the buttons, but the routes only checked sign-in (or, for
+# VEBA, a permission every customer login holds whatever its team role), so a
+# viewer or operator could make those changes by calling the API directly.
+# Only these two team roles are limited: a client_admin, a customer's
+# original login and staff are administrators here.
+TEAM_ROLE_LEVEL = {'client_viewer': 0, 'client_operator': 1}
+TEAM_LEVELS = {'operator': 1, 'administrator': 2}
+TEAM_LEVEL_NAMES = {1: 'an operator or administrator', 2: 'an account administrator'}
+TEAM_VIEW_ONLY_ROLES = frozenset({'client_viewer'})
+
+
+def require_team_can_change(what, minimum='operator'):
+    """Refuse a change from a customer team member whose role is below
+    [minimum] ('operator' or 'administrator').
+
+    [what] names the things being changed, for the message ("drivers",
+    "geofences"). Applies to team roles only: staff, and a customer's other
+    logins, are unaffected. It does not decide sign-in: a route keeps whatever
+    sign-in check it had (access_guard / require_auth).
+    """
+    needed = TEAM_LEVELS[minimum]
+
+    def decorator(f):
+        @wraps(f)
+        def decorated_function(*args, **kwargs):
+            user = getattr(g, 'current_user', None)
+            if not user and not getattr(g, 'service_call', False):
+                account_uid = _extract_account_uid()
+                if account_uid:
+                    role, account_type, _, _ = _get_user_permissions(account_uid)
+                    if role is not None:
+                        user = {'account_uid': account_uid, 'role': role,
+                                'account_type': account_type}
+            role = str((user or {}).get('role') or '').strip().lower()
+            if TEAM_ROLE_LEVEL.get(role, 2) < needed:
+                return reply('error', 403,
+                             f'Only {TEAM_LEVEL_NAMES[needed]} can change {what}. '
+                             'Ask your account administrator.', '')
+            return f(*args, **kwargs)
+        return decorated_function
+    return decorator
 
 
 def require_service_or_staff(f):

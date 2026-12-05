@@ -53,6 +53,28 @@ device_eventsbp = Blueprint("Device Events", __name__)
 # CREATE INDEX idx_notif_event ON dll_event_notifications(event_uid);
 
 
+def _vehicle_client(imei):
+    """(client_uid the vehicle is registered to, problem).
+
+    client_uid is None when the vehicle is not in the register, '' when it is
+    registered to no client yet; problem is set when the register could not
+    be read."""
+    from .waswa_fleet import _cassandra
+    try:
+        session = _cassandra()
+        if session is None:
+            return None, 'no Cassandra session'
+        rows = list(session.execute(
+            session.prepare("SELECT device_client FROM dll_device_basic_data "
+                            "WHERE device_imei = ?"), (str(imei).strip(),)))
+    except Exception as error:      # noqa: BLE001
+        logging.getLogger(__name__).warning('notifications/log: register unreadable: %s', error)
+        return None, str(error)
+    if not rows:
+        return None, None
+    return str(rows[0].device_client or '').strip(), None
+
+
 @device_eventsbp.route("/notifications/log", methods=["POST"])
 # Machine-to-machine (access_guard.INTERNAL_RULES): anyone else could write
 # alerts into a customer's feed.
@@ -85,6 +107,25 @@ def log_notification():
         # Filed under the client the console and the app read, whichever of
         # its logins the caller named (usually the rule owner's account_uid).
         owner_uid = client_root(cur, owner_uid)
+
+        # An alert about a vehicle may only go to that vehicle's client. In
+        # June 2026 three alerts about Timothy Mwandha's UAJ 712X were logged
+        # here under TEST ACCOUNT and shown to that customer (and repeated by
+        # Waswa). Refused when the vehicle is another client's or is not in
+        # the register; 503 when the register cannot be read, so the caller
+        # retries rather than an alert being filed blind.
+        if str(device_imei or '').strip():
+            vehicle_client, problem = _vehicle_client(device_imei)
+            if problem:
+                cur.close()
+                dbconnect.close()
+                return reply("error", 503, "The vehicle register could not be "
+                             "read; try again.", "")
+            if vehicle_client is None or (vehicle_client and vehicle_client != owner_uid):
+                cur.close()
+                dbconnect.close()
+                return reply("error", 409, "This vehicle does not belong to that "
+                             "account; the alert was not logged.", "")
 
         cur.execute("""
             INSERT INTO dll_event_notifications
@@ -135,7 +176,9 @@ def get_notifications(owner_uid):
                    is_read, date_triggered,
                    to_jsonb(n) ->> 'acknowledged_at',
                    to_jsonb(n) ->> 'acknowledged_by',
-                   to_jsonb(n) ->> 'acknowledge_note'
+                   to_jsonb(n) ->> 'acknowledge_note',
+                   to_jsonb(n) ->> 'driver_uid',
+                   to_jsonb(n) ->> 'driver_name'
             FROM dll_event_notifications n
             WHERE owner_uid = %s
               AND (%s::timestamp IS NULL OR date_triggered >= %s::timestamp)
@@ -175,6 +218,9 @@ def get_notifications(owner_uid):
                 "acknowledged_at": _json_stamp(row[12]),
                 "acknowledged_by": row[13] or "",
                 "acknowledge_note": row[14] or "",
+                # The driver the alert is about (migration 060), or "".
+                "driver_uid": row[15] or "",
+                "driver_name": row[16] or "",
                 # Worked out here, not stored: see alert_severity.py.
                 "severity": severity_of(
                     row[2], row[5], row[6], row[8],

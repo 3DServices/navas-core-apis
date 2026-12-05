@@ -27,9 +27,10 @@ import time
 
 _SOURCE = os.path.join(os.path.dirname(__file__), '..', 'endpoints', 'assistant.py')
 
-_WANT_FUNCS = ('_call_model', '_needs_lookup', '_plate_or_imei')
+_WANT_FUNCS = ('_call_model', '_needs_lookup', '_plate_or_imei', '_retry_after')
 _WANT_CONSTS = ('_NO_LOOKUP', '_CONNECT_RETRIES', '_RETRY_BACKOFF',
-                '_OPENROUTER_FAILURES', '_FLEET_QUESTION')
+                '_OPENROUTER_FAILURES', '_FLEET_QUESTION', '_RETRY_STATUSES',
+                '_RETRY_AFTER_MAX', '_CALL_TIMEOUT')
 
 
 class _Response:
