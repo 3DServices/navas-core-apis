@@ -22,8 +22,11 @@ cannot disagree about them:
       - no currency amounts, ever (the pricing block extends to what staff
         write, not only to what documents say);
       - text about money, approvals or account actions is 'policy' and needs
-        two approvers; nobody can lower that;
-      - nobody approves their own correction (the database enforces it too);
+        two approvers who are not administrators; nobody can lower that;
+      - administrators approve corrections themselves, their own included,
+        and one administrator's approval puts a correction live (5 Dec 2026).
+        Anyone else never approves their own; the database refuses an
+        author's approval unless it is marked self_approved (migration 069);
       - editing an approved correction makes a new version; the old one stays
         live until the new one is approved, then retires.
 
@@ -506,28 +509,44 @@ def decide_answer(cur, who, answer_uid, decision, note=None):
     if current['status'] != 'pending':
         raise RuleError(f"Only a submitted correction can be decided; this "
                         f"one is {current['status']}.", 409)
-    if current['authored_by'] == who['account_uid']:
+    # Administrators approve corrections themselves, their own included
+    # (business decision, 5 Dec 2026). Anyone else still needs another person.
+    own = current['authored_by'] == who['account_uid']
+    if own and not who.get('is_admin'):
         raise RuleError('You wrote this correction, so someone else has to '
                         'approve it.', 403)
     if decision == 'reject' and not _clean(note):
         raise RuleError('Say why it is rejected, so the author can fix it.')
 
+    # The database refuses an author's approval unless the row says it is a
+    # self-approval (migration 069), so it is only named when it is one.
+    columns = "answer_uid, approver_account_uid, decision, note"
+    values = [answer_uid, who['account_uid'], decision, _clean(note)]
+    if own:
+        columns += ", self_approved"
+        values.append(True)
     try:
         cur.execute(
-            "INSERT INTO dll_waswa_answer_approvals "
-            "(answer_uid, approver_account_uid, decision, note) "
-            "VALUES (%s, %s, %s, %s) "
+            f"INSERT INTO dll_waswa_answer_approvals ({columns}) "
+            f"VALUES ({', '.join(['%s'] * len(values))}) "
             "ON CONFLICT (answer_uid, approver_account_uid) DO UPDATE "
             "SET decision = EXCLUDED.decision, note = EXCLUDED.note, "
             "    created_at = NOW()",
-            (answer_uid, who['account_uid'], decision, _clean(note)))
+            values)
+    except psycopg2.errors.UndefinedColumn:
+        raise RuleError('Approving your own correction needs database '
+                        'migration 069, which has not been applied yet.', 503)
     except psycopg2.errors.CheckViolation:
         raise RuleError('You wrote this correction, so someone else has to '
                         'approve it.', 403)
 
+    # Recorded as such, so the log never reads as if two people agreed.
     log(cur, who, 'approval', f'correction_{decision}',
-        _clean(note) or f'{decision}d',
-        {'answer_uid': answer_uid, 'sensitivity': current['sensitivity']},
+        (_clean(note) or f'{decision}d')
+        + (' [self-approved: author is an administrator]'
+           if own and decision == 'approve' else ''),
+        {'answer_uid': answer_uid, 'sensitivity': current['sensitivity'],
+         'self_approved': own and decision == 'approve'},
         message_uid=current['source_message_uid'])
 
     if decision == 'reject':
@@ -538,7 +557,8 @@ def decide_answer(cur, who, answer_uid, decision, note=None):
     cur.execute("SELECT COUNT(*) FROM dll_waswa_answer_approvals "
                 "WHERE answer_uid=%s AND decision='approve'", (answer_uid,))
     approvals = cur.fetchone()[0]
-    if approvals < current['approvals_required']:
+    # One administrator's approval is enough, policy corrections included.
+    if approvals < current['approvals_required'] and not who.get('is_admin'):
         return get_answer(cur, answer_uid)
 
     review_due = current['review_due'] or (
@@ -642,7 +662,8 @@ def confirm_answer(cur, who, answer_uid, review_due=None, note=None):
     current = get_answer(cur, answer_uid, lock=True)
     if current['status'] != 'approved':
         raise RuleError('Only a live correction can be confirmed.', 409)
-    if current['authored_by'] == who['account_uid'] and current['sensitivity'] == 'policy':
+    if (current['authored_by'] == who['account_uid']
+            and current['sensitivity'] == 'policy' and not who.get('is_admin')):
         raise RuleError('A policy correction is confirmed by someone other '
                         'than its author.', 403)
     due = _normalise({'review_due': review_due}).get('review_due') if review_due \
@@ -754,14 +775,16 @@ def set_source_audience(cur, who, source_uid, audience):
     if audience not in ('staff', 'everyone'):
         raise RuleError("audience must be 'staff' or 'everyone'.")
     if audience == 'everyone':
-        # Showing an internal document to customers is a second person's call:
-        # whoever uploaded it cannot also open it to every customer.
+        # Showing an internal document to customers is a second person's call,
+        # unless that person is an administrator: administrators upload and
+        # approve documents themselves (business decision, 5 Dec 2026).
         cur.execute("SELECT ingested_by, audience FROM dll_waswa_sources "
                     "WHERE source_uid=%s", (str(source_uid),))
         row = cur.fetchone()
         if not row:
             raise RuleError('No such document.', 404)
-        if row[1] != 'everyone' and row[0] and str(row[0]) == who['account_uid']:
+        if (row[1] != 'everyone' and row[0] and str(row[0]) == who['account_uid']
+                and not who.get('is_admin')):
             raise RuleError('You uploaded this document, so someone else has '
                             'to make it visible to customers.', 403)
     cur.execute("UPDATE dll_waswa_sources SET audience=%s, updated_at=NOW() "

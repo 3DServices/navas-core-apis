@@ -48,7 +48,8 @@ from werkzeug.exceptions import RequestEntityTooLarge
 
 from . import waswa_answers as wa
 from . import waswa_documents as wd
-from .globals import reply, _extract_account_uid, log_audit_event
+from .globals import (reply, _extract_account_uid, log_audit_event,
+                      is_internal_account)
 
 
 # ── Plumbing ───────────────────────────────────────────────────────────────
@@ -164,6 +165,58 @@ def _db_message(error):
 
 def _iso(value):
     return value.isoformat() if hasattr(value, 'isoformat') else value
+
+
+def _owners(cur, account_uids):
+    """Who each conversation belongs to: {account_uid: {...}}.
+
+    client_name is the company the login belongs to: the client account
+    itself, or the client its account_root points at. A 3D Services staff
+    login has no client and is labelled as staff instead.
+    """
+    uids = sorted({str(u) for u in account_uids if u})
+    if not uids:
+        return {}
+    cur.execute(
+        "SELECT r.account_uid::text, r.display_name, r.log_username, "
+        "       r.account_clearance, r.account_type, "
+        "       COALESCE(own.client_name, parent.client_name) "
+        "FROM dll_access_relay r "
+        "LEFT JOIN dll_client_accounts own ON own.client_uid::text = r.account_uid::text "
+        "      AND (own.is_deleted = FALSE OR own.is_deleted IS NULL) "
+        "LEFT JOIN dll_client_accounts parent ON parent.client_uid::text = r.account_root::text "
+        "      AND (parent.is_deleted = FALSE OR parent.is_deleted IS NULL) "
+        "WHERE r.account_uid::text = ANY(%s)", (uids,))
+    out = {}
+    for uid, display, username, role, account_type, client in (
+            cur.fetchall() if cur.rowcount > 0 else []):
+        staff = is_internal_account(role, account_type) and not client
+        out[uid] = {'client_name': client,
+                    'user_name': display or username,
+                    'is_staff': bool(staff)}
+    return out
+
+
+def _with_owner(item, owners):
+    owner = owners.get(str(item.get('account_uid')), {})
+    item['client_name'] = owner.get('client_name')
+    item['user_name'] = owner.get('user_name')
+    item['is_staff'] = owner.get('is_staff', False)
+    return item
+
+
+def _audit_read(who, conversation_uid, owner):
+    """CMS-only audit of a reviewer opening a conversation. No tenant, so the
+    customer whose conversation it is never sees the entry."""
+    try:
+        log_audit_event(who['account_uid'], 'VIEW',
+                        f'Waswa conversation opened: {conversation_uid}', 'AI',
+                        tenant_id=None, ip_address=request.remote_addr,
+                        meta={'conversation_uid': conversation_uid,
+                              'owner_account_uid': owner.get('account_uid'),
+                              'client_name': owner.get('client_name')})
+    except Exception:      # noqa: BLE001 -- never fail the read over the audit
+        current_app.logger.exception('[waswa] conversation read audit failed')
 
 
 def _int_arg(name, default, cap):
@@ -317,9 +370,11 @@ def conversations():
                 'started_at', 'last_activity_at', 'messages', 'first_question',
                 'flags')
         rows = [dict(zip(keys, r)) for r in (cur.fetchall() if cur.rowcount > 0 else [])]
+        owners = _owners(cur, [r['account_uid'] for r in rows])
         for r in rows:
             r['started_at'] = _iso(r['started_at'])
             r['last_activity_at'] = _iso(r['last_activity_at'])
+            _with_owner(r, owners)
         return {'conversations': rows, 'limit': limit, 'offset': offset}
     return _read(work)
 
@@ -337,6 +392,7 @@ def conversation(conversation_uid):
                          'started_at', 'last_activity_at'), row))
         head['started_at'] = _iso(head['started_at'])
         head['last_activity_at'] = _iso(head['last_activity_at'])
+        _with_owner(head, _owners(cur, [head['account_uid']]))
 
         cur.execute("SELECT message_uid, turn_index, role, content, intent, "
                     "router_tier, model, prompt_version, blocked_reason, "
@@ -372,6 +428,9 @@ def conversation(conversation_uid):
             m['evidence'] = evidence.get(m['message_uid'], [])
             m['feedback'] = fb.get(m['message_uid'], [])
         head['messages'] = messages
+        # Audited once everything was read: a missing conversation or a
+        # failed query is never recorded as a view.
+        _audit_read(who, conversation_uid, head)
         return head
     return _read(work)
 
